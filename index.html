@@ -1630,7 +1630,16 @@ function applyTerrain() {
     if (!map.getSource(TERRAIN_SOURCE)) {
       map.addSource(TERRAIN_SOURCE, {
         type: 'raster-dem', tiles: [terrainTilesUrl()],
-        tileSize: 256, maxzoom: 18,
+        tileSize: 256,
+        // LINZ publishes the DEM to z18, but this must NOT say 18. Under
+        // terrain MapLibre drapes each overlay onto the terrain tile pyramid,
+        // and an overlay whose own maxzoom runs deeper than the DEM's loses
+        // coverage across part of the view — the WMTS tile layers default to
+        // maxzoom 22, so a tilted view showed them over the near ground and
+        // bare basemap beyond it. Declaring 22 here lets MapLibre overzoom the
+        // DEM tiles, which costs nothing: at z18 the mesh is already far finer
+        // than an 8 m DEM justifies.
+        maxzoom: 22,
         attribution: 'Elevation © Toitū Te Whenua Land Information New Zealand',
       });
     }
