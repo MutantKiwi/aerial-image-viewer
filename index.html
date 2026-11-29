@@ -563,6 +563,22 @@ window._zstdReady = new Promise((resolve, reject) => {
     transition: border-color 0.2s;
   }
   #compass:hover { border-color: var(--accent2); }
+  /* 3D terrain toggle — same chip as the compass, one slot to its left */
+  #terrain-toggle {
+    position: fixed; top: 16px; right: 100px; z-index: 15;
+    width: 38px; height: 38px; cursor: pointer;
+    background: rgba(10,12,15,0.92); border: 1px solid var(--border);
+    border-radius: 50%; backdrop-filter: blur(10px);
+    display: flex; align-items: center; justify-content: center;
+    font-family: monospace; font-size: 12px; font-weight: 800;
+    letter-spacing: 0.5px; color: rgba(255,255,255,0.55);
+    user-select: none; transition: border-color 0.2s, color 0.2s, background 0.2s;
+  }
+  #terrain-toggle:hover { border-color: var(--accent2); color: #fff; }
+  #terrain-toggle.on {
+    color: #e8ff47; border-color: #e8ff47; background: rgba(232,255,71,0.12);
+  }
+
   #compass svg { transition: transform 0.1s; }
 
 
@@ -871,6 +887,8 @@ window._zstdReady = new Promise((resolve, reject) => {
     </optgroup>
   </select>
 </div>
+
+<div id="terrain-toggle" title="3D terrain — tilt the map and drape sheets over the land">3D</div>
 
 <div id="compass" title="Click to reset bearing">
   <svg id="compass-arrow" width="20" height="20" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg">
@@ -1566,6 +1584,160 @@ const BASEMAPS = {
 // ── Terrain (3D) ──────────────────────────────────────────────────────────────
 
 
+// LINZ serves both of these through its tile API, but only with a `pipeline`
+// parameter — without it the endpoint returns 404, which the style JSON does
+// not advertise.
+const TERRAIN_SOURCE   = 'linz-terrain';
+const HILLSHADE_SOURCE = 'linz-hillshade';
+const HILLSHADE_LAYER  = 'linz-hillshade';
+
+// Bare earth, not the DSM: the surface model includes buildings and canopy,
+// which makes a draped map sheet look printed on shrubbery.
+const terrainTilesUrl = () =>
+  `https://basemaps.linz.govt.nz/v1/tiles/elevation/WebMercatorQuad/{z}/{x}/{y}.png`
+  + `?pipeline=terrain-rgb&api=${LINZ_KEY}`;
+const hillshadeTilesUrl = () =>
+  `https://basemaps.linz.govt.nz/v1/tiles/hillshade-igor/WebMercatorQuad/{z}/{x}/{y}.webp`
+  + `?pipeline=color-ramp-opacity&api=${LINZ_KEY}`;
+
+const TERRAIN_EXAGGERATION = 1.4;   // NZ relief reads flat at 1.0 on screen
+const TERRAIN_PITCH        = 60;    // MapLibre's default maxPitch
+
+let _terrainOn = false;
+
+// The hillshade belongs UNDER the sheets. Layers added later sit on top, so
+// pass the lowest COG layer as beforeId; undefined when nothing is loaded
+// yet, which puts it straight above the basemap.
+function _lowestCogLayerId() {
+  for (const e of _cogMap.values()) {
+    if (e.layerId && map.getLayer(e.layerId)) return e.layerId;
+  }
+  return undefined;
+}
+
+// The LINZ topographic styles already draw their own hillshade. Adding ours
+// on top of theirs double-darkens every slope, so only supply one where the
+// basemap has none — which is every mapspast style, and the aerial.
+function _styleHasHillshade() {
+  const layers = (map.getStyle() || {}).layers || [];
+  return layers.some(l => l.id !== HILLSHADE_LAYER &&
+    (l.type === 'hillshade' || /hillshade/i.test(l.source || '')));
+}
+
+function applyTerrain() {
+  if (!_terrainOn) return;
+  try {
+    if (!map.getSource(TERRAIN_SOURCE)) {
+      map.addSource(TERRAIN_SOURCE, {
+        type: 'raster-dem', tiles: [terrainTilesUrl()],
+        tileSize: 256, maxzoom: 18,
+        attribution: 'Elevation © Toitū Te Whenua Land Information New Zealand',
+      });
+    }
+    if (!_styleHasHillshade()) {
+      if (!map.getSource(HILLSHADE_SOURCE)) {
+        map.addSource(HILLSHADE_SOURCE, {
+          type: 'raster', tiles: [hillshadeTilesUrl()],
+          tileSize: 256, minzoom: 0, maxzoom: 18,
+        });
+      }
+      if (!map.getLayer(HILLSHADE_LAYER)) {
+        map.addLayer({
+          id: HILLSHADE_LAYER, type: 'raster', source: HILLSHADE_SOURCE,
+          // LINZ's own opacity ramp from topolite-v2: barely there when zoomed
+          // out, stronger once the relief is legible.
+          paint: { 'raster-opacity':
+            { stops: [[0, 0.25], [5, 0.25], [8, 0.3], [12, 0.4], [16, 0.5]] } },
+        }, _lowestCogLayerId());
+      }
+    }
+    map.setTerrain({ source: TERRAIN_SOURCE, exaggeration: TERRAIN_EXAGGERATION });
+  } catch (err) {
+    debugLog('terrain: ' + err.message, 'warn');
+  }
+}
+
+function clearTerrain() {
+  // setTerrain(null) first — removing a source still bound as terrain throws.
+  try { map.setTerrain(null); } catch (e) { /* not set */ }
+  for (const [kind, id] of [['layer', HILLSHADE_LAYER],
+                            ['source', HILLSHADE_SOURCE],
+                            ['source', TERRAIN_SOURCE]]) {
+    try {
+      if (kind === 'layer' && map.getLayer(id)) map.removeLayer(id);
+      if (kind === 'source' && map.getSource(id)) map.removeSource(id);
+    } catch (e) { /* already gone with the style */ }
+  }
+}
+
+function setTerrainEnabled(on) {
+  _terrainOn = !!on;
+  const btn = document.getElementById('terrain-toggle');
+  if (btn) btn.classList.toggle('on', _terrainOn);
+
+  if (_terrainOn) {
+    applyTerrain();
+    if (map.getPitch() < 10) map.easeTo({ pitch: TERRAIN_PITCH, duration: 600 });
+  } else {
+    clearTerrain();
+    map.easeTo({ pitch: 0, duration: 600 });
+  }
+  // The shape of the visible ground changed, so every sheet needs re-reading
+  // at the resolution the new view justifies.
+  setTimeout(() => renderAllCogs(), 700);
+}
+
+const _terrainBtn = document.getElementById('terrain-toggle');
+if (_terrainBtn) {
+  _terrainBtn.addEventListener('click', () => setTerrainEnabled(!_terrainOn));
+}
+
+
+// ── Viewport in NZTM, clamped for pitch ──────────────────────────────────────
+// Tilted, the camera sees to the horizon, so map.getBounds() returns a box
+// many times the ground actually worth drawing. Fed to the window maths in
+// renderOneCog it makes every sheet read its whole extent and then pick an
+// overview sized for the horizon — blurry right where the user is looking,
+// and far more range requests than the view earns.
+//
+// So unproject the canvas rectangle instead, with its top edge pulled down as
+// pitch grows. The discarded strip is the far field, a few pixels tall on
+// screen; keeping the top edge well below the horizon also keeps unproject
+// out of the region where it diverges.
+const PITCH_CLAMP_MAX = 0.55;    // never discard more than the top 55%
+
+function viewportNZTM() {
+  const pitch = map.getPitch();
+  if (pitch < 1) {
+    const b = map.getBounds();
+    const [minE, minN] = toNZTM(b.getWest(), b.getSouth());
+    const [maxE, maxN] = toNZTM(b.getEast(), b.getNorth());
+    return { minE, minN, maxE, maxN };
+  }
+  const c = map.getCanvas();
+  const W = c.clientWidth || c.width;
+  const H = c.clientHeight || c.height;
+  const maxPitch = (map.transform && map.transform.maxPitch) || 60;
+  const yTop = H * Math.min(PITCH_CLAMP_MAX, (pitch / maxPitch) * PITCH_CLAMP_MAX);
+
+  const es = [], ns = [];
+  for (const [x, y] of [[0, yTop], [W, yTop], [0, H], [W, H]]) {
+    const ll = map.unproject([x, y]);
+    if (!isFinite(ll.lng) || !isFinite(ll.lat)) continue;
+    const [e, n] = toNZTM(ll.lng, ll.lat);
+    es.push(e); ns.push(n);
+  }
+  if (es.length < 2) {           // degenerate — fall back to the plain box
+    const b = map.getBounds();
+    const [minE, minN] = toNZTM(b.getWest(), b.getSouth());
+    const [maxE, maxN] = toNZTM(b.getEast(), b.getNorth());
+    return { minE, minN, maxE, maxN };
+  }
+  return { minE: Math.min(...es), minN: Math.min(...ns),
+           maxE: Math.max(...es), maxN: Math.max(...ns) };
+}
+
+
 // Switch basemap while preserving all COG overlays and terrain
 async function setBasemap(key) {
   const bm = BASEMAPS[key];
@@ -1586,6 +1758,10 @@ async function setBasemap(key) {
 
   // Re-add the overlays once the new style has loaded
   map.once('styledata', () => {
+    // Terrain first: setStyle discarded it along with everything else, and
+    // re-adding it before the sheets puts the hillshade underneath them.
+    applyTerrain();
+
     cogSnapshot.forEach(snap => {
       try {
         if (snap.kind === 'wmts') {
@@ -3586,12 +3762,12 @@ async function renderOneCog(cog) {
   if (cog.status === 'done') { cog.status = 'rendering'; _updateCogBar(); }
 
   try {
-    const vp  = map.getBounds();
     const vpW = map.getCanvas().width;
     const vpH = map.getCanvas().height;
 
-    const [vpMinE, vpMinN] = toNZTM(vp.getWest(), vp.getSouth());
-    const [vpMaxE, vpMaxN] = toNZTM(vp.getEast(), vp.getNorth());
+    // Pitch-aware: see viewportNZTM. At pitch 0 this is map.getBounds().
+    const { minE: vpMinE, minN: vpMinN,
+            maxE: vpMaxE, maxN: vpMaxN } = viewportNZTM();
 
     const intMinE = Math.max(vpMinE, cog.minE), intMinN = Math.max(vpMinN, cog.minN);
     const intMaxE = Math.min(vpMaxE, cog.maxE), intMaxN = Math.min(vpMaxN, cog.maxN);
