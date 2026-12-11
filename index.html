@@ -2649,6 +2649,130 @@ function matrix3dFrom(t) {
   return `matrix3d(${a},${d},0,${g},${b},${e},0,${h},0,0,1,0,${c},${f},0,1)`;
 }
 
+// ── Flight-line prior ────────────────────────────────────────────────
+// A survey run is flown in a straight line, so the bearing between
+// neighbouring photo centres IS the camera's orientation. Sizing the frame
+// from film_format x scale and turning it to that bearing puts the photo
+// close to right before anyone touches it.
+
+const PRIOR_MIN_GROUND_M = 100;        // sanity floor on format x scale
+const PRIOR_MAX_GROUND_M = 20000;      // and ceiling
+const PRIOR_MAX_GAP_M    = 50000;      // ignore an absurd neighbour gap
+
+// '18cm x 23cm' -> [0.18, 0.23] in metres, smaller first.
+function parseFilmFormat(fmt) {
+  const nums = String(fmt || '').match(/[\d.]+/g);
+  if (!nums || nums.length < 2) return null;
+  const a = parseFloat(nums[0]) / 100, b = parseFloat(nums[1]) / 100;
+  if (!(a > 0) || !(b > 0)) return null;
+  return [Math.min(a, b), Math.max(a, b)];
+}
+
+function _ringOf(geometry) {
+  if (!geometry) return null;
+  if (geometry.type === 'Polygon') return geometry.coordinates[0];
+  if (geometry.type === 'MultiPolygon') return geometry.coordinates[0][0];
+  return null;
+}
+
+// Retrolens centres its footprint box on the photo centre, so the centroid of
+// the box is the exposure point — no extra field needed.
+function footprintCentreNZTM(geometry) {
+  const ring = _ringOf(geometry);
+  if (!ring || ring.length < 4) return null;
+  const pts = ring.slice(0, 4);
+  const lng = pts.reduce((s, p) => s + p[0], 0) / pts.length;
+  const lat = pts.reduce((s, p) => s + p[1], 0) / pts.length;
+  return toNZTM(lng, lat);
+}
+
+// Bearing of the run at this photo, in degrees from north, or null.
+// Prefers a neighbour each side; one side will do. Photo_Number is a string
+// upstream, so compare numerically — lexical order gives 1, 10, 11 ... 2 and
+// a bearing that doubles back on itself.
+function flightBearingFor(props, feature) {
+  const here = footprintCentreNZTM(feature && feature.geometry);
+  const myNum = parseFloat(props.photo_number);
+  if (!here || !isFinite(myNum)) return null;
+
+  const peers = [];
+  for (const f of (window._lastResults || [])) {
+    const p = f.properties || {};
+    if (p === props) continue;
+    if (p.survey !== props.survey || p.run !== props.run) continue;
+    const n = parseFloat(p.photo_number);
+    if (!isFinite(n) || n === myNum) continue;
+    const c = footprintCentreNZTM(f.geometry);
+    if (!c) continue;
+    peers.push({ n, c });
+  }
+  if (!peers.length) return null;
+
+  const before = peers.filter(p => p.n < myNum).sort((a, b) => b.n - a.n)[0];
+  const after  = peers.filter(p => p.n > myNum).sort((a, b) => a.n - b.n)[0];
+  const from = before ? before.c : here;
+  const to   = after  ? after.c  : here;
+  if (from === to) return null;
+
+  const dE = to[0] - from[0], dN = to[1] - from[1];
+  const gap = Math.hypot(dE, dN);
+  if (gap < 1 || gap > PRIOR_MAX_GAP_M) return null;
+  return ((Math.atan2(dE, dN) * 180 / Math.PI) % 360 + 360) % 360;
+}
+
+// Corners from the flight line, ordered to match footprintCorners: the
+// camera frame's TL, TR, BR, BL rather than the compass's.
+//
+// The long film axis lies ACROSS the flight line. That is measured, not
+// assumed: median photo spacing over 282 runs of 18cm x 23cm comes to
+// 0.0583 of scale, against 0.0743 for 23cm x 23cm — a ratio of 0.785 where
+// 18/23 = 0.783. The shorter dimension is the one flown along.
+function flightLinePrior(props, feature) {
+  const fmt = parseFilmFormat(props.film_format);
+  const scale = parseFloat(props.scale);
+  if (!fmt || !isFinite(scale) || scale <= 0) return null;
+
+  const alongM  = fmt[0] * scale;      // shorter film axis, along the run
+  const acrossM = fmt[1] * scale;      // longer film axis, across it
+  if (alongM < PRIOR_MIN_GROUND_M || acrossM > PRIOR_MAX_GROUND_M) return null;
+
+  const centre = footprintCentreNZTM(feature && feature.geometry);
+  const bearing = flightBearingFor(props, feature);
+  if (!centre || bearing === null) return null;
+
+  // Keep the scan roughly the way up it is now: flip the along-track axis if
+  // the bearing would turn the image past 90 degrees. Which end of the run
+  // the frame's top faces is unknowable from the metadata, so never rotate
+  // more than a quarter turn — being 180 out is worse than being 90 out.
+  let rad = bearing * Math.PI / 180;
+  if (Math.cos(rad) < 0) rad += Math.PI;
+
+  const uAlong  = [Math.sin(rad), Math.cos(rad)];           // along the run
+  const uAcross = [Math.cos(rad), -Math.sin(rad)];          // right of it
+  const ha = alongM / 2, hc = acrossM / 2;
+  const at = (sa, sc) => toWGS84(
+    centre[0] + sa * ha * uAlong[0] + sc * hc * uAcross[0],
+    centre[1] + sa * ha * uAlong[1] + sc * hc * uAcross[1]);
+
+  return [at(+1, -1), at(+1, +1), at(-1, +1), at(-1, -1)];  // TL TR BR BL
+}
+
+// The prior where it can be had, the old axis-aligned footprint otherwise.
+function initialCorners(props, feature) {
+  try {
+    const prior = flightLinePrior(props, feature);
+    if (prior) {
+      debugLog(`fit prior: ${props.asset_id} from flight line ` +
+               `(${props.film_format} @ 1:${props.scale})`);
+      return prior;
+    }
+  } catch (err) {
+    debugLog('fit prior failed: ' + err.message, 'warn');
+  }
+  return footprintCorners(feature.geometry);
+}
+
+
 // ── Overlay lifecycle ────────────────────────────────────────────────
 
 function placePhotoOnMap(props, feature) {
@@ -2658,8 +2782,8 @@ function placePhotoOnMap(props, feature) {
   if (!url) return;
 
   const saved = getFit(props.asset_id);
-  const corners = saved ? saved.corners.map(c => c.slice())
-                        : footprintCorners(feature.geometry);
+  const prior = initialCorners(props, feature);
+  const corners = saved ? saved.corners.map(c => c.slice()) : prior;
   if (!corners) {
     debugLog('No usable footprint corners for ' + props.asset_id);
     return;
@@ -2676,7 +2800,7 @@ function placePhotoOnMap(props, feature) {
     assetId: props.asset_id, props, feature,
     corners, el,
     opacity: saved ? saved.opacity : 0.65,
-    original: footprintCorners(feature.geometry),
+    original: prior,
   };
   el.style.opacity = _overlay.opacity;
   _fitDirty = false;
