@@ -501,6 +501,9 @@ window._zstdReady = new Promise((resolve, reject) => {
   }
   .photo-meta { font-size: 11px; opacity: 0.7; margin-top: 2px; }
   .sup-badge { color: var(--accent2); opacity: 0.95; }
+  .fit-star { color: #4ade80; opacity: 0.95; }
+  #fit-share.hidden { display: none; }
+
 
   #photo-lightbox {
     position: fixed; inset: 0; z-index: 300;
@@ -837,14 +840,16 @@ window._zstdReady = new Promise((resolve, reject) => {
     <span id="fit-opacity-val">65%</span>
   </div>
   <div class="fit-row wrap">
-    <button class="fit-btn" onclick="transformQuad(-1,1)" title="Rotate anticlockwise">&#8634;</button>
-    <button class="fit-btn" onclick="transformQuad(1,1)" title="Rotate clockwise">&#8635;</button>
-    <button class="fit-btn" onclick="transformQuad(0,1.02)" title="Enlarge">+</button>
-    <button class="fit-btn" onclick="transformQuad(0,0.98)" title="Shrink">&minus;</button>
+    <button class="fit-btn" data-nudge="rot" data-rot="-1" title="Rotate anticlockwise &mdash; hold to keep turning">&#8634;</button>
+    <button class="fit-btn" data-nudge="rot" data-rot="1" title="Rotate clockwise &mdash; hold to keep turning">&#8635;</button>
+    <button class="fit-btn" data-nudge="scale" data-scale="1.02" title="Enlarge &mdash; hold to keep growing">+</button>
+    <button class="fit-btn" data-nudge="scale" data-scale="0.98" title="Shrink &mdash; hold to keep shrinking">&minus;</button>
     <button class="fit-btn" onclick="resetFit()">Reset</button>
   </div>
   <div class="fit-row wrap">
     <button class="fit-btn primary" onclick="saveCurrentFit(this)">Save fit</button>
+    <button class="fit-btn" id="fit-share" onclick="publishFit(this)"
+      title="Publish this fit so anyone opening the photo gets it already placed">Share fit</button>
     <button class="fit-btn" onclick="exportWorldFile(this)" title="Download .jgw + .prj — use alongside the full-resolution JPG">World file</button>
     <button class="fit-btn" onclick="exportPointsFile(this)" title="QGIS Georeferencer points file (exact for warped fits)">QGIS points</button>
     <button class="fit-btn" onclick="copyGdalCommand(this)" title="Copy a GDAL command to build a GeoTIFF">GDAL</button>
@@ -2479,6 +2484,9 @@ function appendPhotoCard(feature, index, target, superseded) {
         ${superseded ? `<div class="photo-meta sup-badge"
           title="This survey is also published as georeferenced imagery">
           &#9635; georeferenced version available</div>` : ''}
+        ${hasCommunityFit(props.asset_id) ? `<div class="photo-meta fit-star"
+          title="Georeferenced by the community — opens already placed">
+          &#9733; georeferenced by the community</div>` : ''}
       </div>
       <svg class="card-chevron" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>
     </div>
@@ -2812,6 +2820,9 @@ function placePhotoOnMap(props, feature) {
     redrawOverlay();
   });
 
+  // Nothing of yours saved for this one? See if somebody else has placed it.
+  if (!saved) applyCommunityFit(props.asset_id);
+
   buildHandles();
   showFitPanel();
   redrawOverlay();
@@ -2916,6 +2927,183 @@ function transformQuad(rotateDeg, scaleFactor) {
   refreshHandlePositions();
   redrawOverlay();
 }
+
+// ── Press-and-hold nudges ────────────────────────────────────────────
+// A tap is still one small step. Holding repeats, after a pause long
+// enough that a tap stays a tap. The rotation step grows after a moment,
+// so a quarter turn takes about a second instead of ninety clicks; the
+// scale step does not, because repeated multiplication compounds on its
+// own and ramping it as well runs away.
+
+const NUDGE_FIRST_DELAY = 350;   // ms held before repeating starts
+const NUDGE_INTERVAL    = 70;    // ms between repeats
+const NUDGE_RAMP_AFTER  = 600;   // ms held before the rotation step grows
+const NUDGE_RAMP_FACTOR = 4;
+
+let _nudgeTimer = null;
+
+function _nudgeStep(kind, rot, scale, heldMs) {
+  if (!_overlay) { stopNudge(); return; }
+  if (kind === 'rot') {
+    transformQuad(rot * (heldMs > NUDGE_RAMP_AFTER ? NUDGE_RAMP_FACTOR : 1), 1);
+  } else {
+    transformQuad(0, scale);
+  }
+}
+
+function stopNudge() {
+  if (_nudgeTimer) { clearTimeout(_nudgeTimer); _nudgeTimer = null; }
+}
+
+function startNudge(ev) {
+  const btn = ev.currentTarget;
+  const kind  = btn.dataset.nudge;
+  const rot   = parseFloat(btn.dataset.rot   || '0');
+  const scale = parseFloat(btn.dataset.scale || '1');
+  ev.preventDefault();
+  // Capture the pointer so releasing off the button still stops the repeat.
+  try { btn.setPointerCapture(ev.pointerId); } catch (e) { /* older browser */ }
+  stopNudge();
+  const t0 = performance.now();
+  _nudgeStep(kind, rot, scale, 0);
+  _nudgeTimer = setTimeout(function tick() {
+    _nudgeStep(kind, rot, scale, performance.now() - t0);
+    _nudgeTimer = setTimeout(tick, NUDGE_INTERVAL);
+  }, NUDGE_FIRST_DELAY);
+}
+
+document.querySelectorAll('#fit-panel [data-nudge]').forEach(btn => {
+  btn.addEventListener('pointerdown', startNudge);
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave'])
+    btn.addEventListener(ev, stopNudge);
+});
+// A hold that survives the tab losing focus would spin forever.
+window.addEventListener('blur', stopNudge);
+
+
+// ── Community fits ───────────────────────────────────────────────────
+// A fit saved here goes in localStorage and dies with the browser cache.
+// Published, it lands in the bucket CloudFront already serves, so reading
+// one is a same-origin GET with no Lambda in the path and no CORS. Only
+// publishing costs anything.
+
+const FIT_API   = '';            // Lambda Function URL — set on deploy
+const FIT_STORE = '/fits/';      // same-origin, cached by CloudFront
+
+let _communityFits = null;       // Set of asset ids, loaded once per session
+
+async function loadCommunityIndex() {
+  if (_communityFits) return _communityFits;
+  _communityFits = new Set();
+  try {
+    const r = await fetch(FIT_STORE + 'index.json');
+    if (r.ok) {
+      const j = await r.json();
+      for (const id of (j.ids || [])) _communityFits.add(id);
+      debugLog(`community fits: ${_communityFits.size} registered`);
+    }
+  } catch (err) {
+    debugLog('community fits unavailable: ' + err.message);
+  }
+  markCommunityCards();
+  return _communityFits;
+}
+
+function hasCommunityFit(assetId) {
+  return !!(_communityFits && _communityFits.has(assetId));
+}
+
+// The index arrives after the first cards are drawn, so sweep once it does.
+function markCommunityCards(root) {
+  if (!_communityFits || !_communityFits.size) return;
+  (root || document).querySelectorAll('.photo-card').forEach(card => {
+    const id = card.dataset.layerUrl;
+    if (!id || !_communityFits.has(id)) return;
+    if (card.querySelector('.fit-star')) return;
+    const info = card.querySelector('.card-info');
+    if (!info) return;
+    const tag = document.createElement('div');
+    tag.className = 'photo-meta fit-star';
+    tag.title = 'Georeferenced by the community — opens already placed';
+    tag.innerHTML = '&#9733; georeferenced by the community';
+    info.appendChild(tag);
+  });
+}
+
+async function fetchCommunityFit(assetId) {
+  if (!assetId) return null;
+  try {
+    const r = await fetch(FIT_STORE + encodeURIComponent(assetId) + '.json');
+    if (!r.ok) return null;
+    const j = await r.json();
+    if (!Array.isArray(j.c) || j.c.length !== 4) return null;
+    return { corners: j.c.map(p => p.slice()),
+             opacity: typeof j.o === 'number' ? j.o : 0.65 };
+  } catch (err) {
+    return null;
+  }
+}
+
+async function publishFit(btn) {
+  if (!_overlay) return;
+  if (!FIT_API) { debugLog('no fit endpoint configured', 'warn'); return; }
+  const label = btn ? btn.textContent : '';
+  const say = t => { if (btn) btn.textContent = t; };
+  const restore = () => setTimeout(() => say(label), 1600);
+  say('Sharing…');
+  try {
+    const r = await fetch(FIT_API, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        v: 1,
+        id: _overlay.assetId,
+        c: _overlay.corners.map(c => [+(+c[0]).toFixed(7), +(+c[1]).toFixed(7)]),
+        o: +(+_overlay.opacity).toFixed(2),
+      }),
+    });
+    if (!r.ok) { say('Failed'); restore(); return; }
+    saveFit(_overlay.assetId, _overlay.corners, _overlay.opacity);
+    _fitDirty = false;
+    if (_communityFits) _communityFits.add(_overlay.assetId);
+    markCommunityCards();
+    say('Shared');
+  } catch (err) {
+    debugLog('publish fit failed: ' + err.message, 'warn');
+    say('Failed');
+  }
+  restore();
+}
+
+// Your own saved fit wins; otherwise take the community's if there is one.
+// Applied after the overlay is already on screen so opening stays instant,
+// and only if the same photo is still open when the fetch lands.
+async function applyCommunityFit(assetId) {
+  if (!assetId || getFit(assetId)) return;
+  if (_communityFits && !_communityFits.has(assetId)) return;
+  const fit = await fetchCommunityFit(assetId);
+  if (!fit || !_overlay || _overlay.assetId !== assetId) return;
+  _overlay.corners = fit.corners;
+  _overlay.opacity = fit.opacity;
+  if (_overlay.el) _overlay.el.style.opacity = fit.opacity;
+  const slider = document.getElementById('fit-opacity');
+  if (slider) {
+    slider.value = Math.round(fit.opacity * 100);
+    const out = document.getElementById('fit-opacity-val');
+    if (out) out.textContent = slider.value + '%';
+  }
+  _fitDirty = false;
+  refreshHandlePositions();
+  redrawOverlay();
+  debugLog('applied community fit for ' + assetId);
+}
+
+if (!FIT_API) {
+  const sb = document.getElementById('fit-share');
+  if (sb) sb.classList.add('hidden');
+}
+loadCommunityIndex();
+
 
 // ── Fit control panel ────────────────────────────────────────────────
 
