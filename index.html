@@ -491,6 +491,10 @@ window._zstdReady = new Promise((resolve, reject) => {
   #fit-panel .fit-btn:hover { border-color: var(--accent); color: var(--accent); }
   #fit-panel .fit-btn.primary { border-color: var(--accent); color: var(--accent); }
   #fit-hint { opacity: 0.55; font-size: 10.5px; line-height: 1.4; }
+  /* The hint carries the star when it explains Register; it has to stay
+     readable against the panel rather than inherit the dimmed opacity. */
+  #fit-hint .fit-star { font-size: 11px; margin-right: 2px; }
+  #fit-share .fit-star { margin-right: 4px; }
   #fit-opacity-val { min-width: 32px; text-align: right; opacity: 0.8; }
 
   .panel-thumb {
@@ -856,7 +860,7 @@ window._zstdReady = new Promise((resolve, reject) => {
   <div class="fit-row wrap">
     <button class="fit-btn primary" onclick="saveCurrentFit(this)">Save fit</button>
     <button class="fit-btn" id="fit-share" onclick="publishFit(this)"
-      title="Publish this fit so anyone opening the photo gets it already placed">Share fit</button>
+      title="Publish this fit so anyone opening the photo gets it already placed, and the photo gets a star in the list"><span class="fit-star">&#9733;</span>Register</button>
     <button class="fit-btn" onclick="exportWorldFile(this)" title="Download .jgw + .prj — use alongside the full-resolution JPG">World file</button>
     <button class="fit-btn" onclick="exportPointsFile(this)" title="QGIS Georeferencer points file (exact for warped fits)">QGIS points</button>
     <button class="fit-btn" onclick="copyGdalCommand(this)" title="Copy a GDAL command to build a GeoTIFF">GDAL</button>
@@ -3056,10 +3060,13 @@ async function fetchCommunityFit(assetId) {
 async function publishFit(btn) {
   if (!_overlay) return;
   if (!FIT_API) { debugLog('no fit endpoint configured', 'warn'); return; }
-  const label = btn ? btn.textContent : '';
+  // The label carries the star as markup, so restore innerHTML rather than
+  // the textContent the transient states set — otherwise the star is lost
+  // the first time the button is pressed.
+  const label = btn ? btn.innerHTML : '';
   const say = t => { if (btn) btn.textContent = t; };
-  const restore = () => setTimeout(() => say(label), 1600);
-  say('Sharing…');
+  const restore = () => setTimeout(() => { if (btn) btn.innerHTML = label; }, 1600);
+  say('Registering…');
   try {
     const r = await fetch(FIT_API, {
       method: 'POST',
@@ -3071,15 +3078,21 @@ async function publishFit(btn) {
         o: +(+_overlay.opacity).toFixed(2),
       }),
     });
-    if (!r.ok) { say('Failed'); restore(); return; }
+    if (!r.ok) {
+      say('Failed');
+      setFitHint('Could not register this fit (' + r.status + ') — it is still saved here', 6000);
+      restore(); return;
+    }
     saveFit(_overlay.assetId, _overlay.corners, _overlay.opacity);
     _fitDirty = false;
     if (_communityFits) _communityFits.add(_overlay.assetId);
     markCommunityCards();
-    say('Shared');
+    say('Registered');
+    setFitHint('Registered — this photo now carries a <span class="fit-star">&#9733;</span>in the list for everyone', 6000);
   } catch (err) {
     debugLog('publish fit failed: ' + err.message, 'warn');
     say('Failed');
+    setFitHint('Could not reach the fit store — it is still saved here', 6000);
   }
   restore();
 }
@@ -3317,6 +3330,26 @@ function saveCurrentFit(btn) {
     btn.textContent = 'Saved';
     setTimeout(() => { btn.textContent = t; }, 1200);
   }
+  // Save and Register sit side by side with near-identical labels, and only
+  // one of them puts a star on the photo. Say so at the moment it matters,
+  // rather than leaving someone to save, refresh, and find nothing changed.
+  if (!hasCommunityFit(_overlay.assetId)) setFitHint(
+    'Saved in this browser only — press <span class="fit-star">&#9733;</span>Register to share it', 6000);
+}
+
+// Swap the hint line for a while, then put the drag instructions back.
+let _fitHintTimer = null;
+const FIT_HINT_DEFAULT =
+  'Drag corner dots to stretch &middot; square handle to move';
+
+function setFitHint(html, ms) {
+  const el = document.getElementById('fit-hint');
+  if (!el) return;
+  if (_fitHintTimer) clearTimeout(_fitHintTimer);
+  el.innerHTML = html;
+  if (ms) _fitHintTimer = setTimeout(() => {
+    el.innerHTML = FIT_HINT_DEFAULT; _fitHintTimer = null;
+  }, ms);
 }
 
 function copyGdalCommand(btn) {
