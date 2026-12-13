@@ -93,11 +93,32 @@ window._zstdReady = new Promise((resolve, reject) => {
     width: 340px; box-sizing: border-box;
     background: rgba(10,12,15,0.92); border: 1px solid var(--border);
     border-radius: 5px; backdrop-filter: blur(10px);
-    padding: 8px 12px; color: var(--text); font-size: 12px;
+    padding: 5px 12px 5px 6px; color: var(--text); font-size: 12px;
     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    display: flex; align-items: center; gap: 8px;
     transition: color 0.2s, top 0.25s cubic-bezier(0.16,1,0.3,1);
   }
   #coords-bar.active { color: var(--accent2); }
+  /* The selector is deliberately quiet: the number is the content, the
+     system is a setting you change rarely. */
+  #coord-sys {
+    flex: 0 0 auto; background: transparent; border: 1px solid var(--border);
+    border-radius: 4px; color: var(--muted); font-size: 11px;
+    padding: 3px 20px 3px 7px; cursor: pointer;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    appearance: none; -webkit-appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' fill='none' stroke='%236b7280' stroke-width='2.5' viewBox='0 0 24 24'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E");
+    background-repeat: no-repeat; background-position: right 6px center;
+    transition: color 0.15s, border-color 0.15s;
+  }
+  #coord-sys:hover { color: var(--text); border-color: rgba(255,255,255,0.15); }
+  #coord-sys:focus { outline: none; border-color: var(--accent2); }
+  #coord-sys option { background: #0f1114; color: var(--text); }
+  #coords-val {
+    flex: 1 1 auto; font-family: 'Consolas', 'SF Mono', monospace;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  #coords-val .outside { color: var(--danger); opacity: 0.85; }
   /* While the fit panel is open, positionCoordsBar() overrides `top`
      with the panel's measured bottom edge. */
 
@@ -924,7 +945,17 @@ window._zstdReady = new Promise((resolve, reject) => {
   </svg>
 </div>
 
-<div id="coords-bar">— , —</div>
+<div id="coords-bar">
+  <select id="coord-sys" title="Coordinate system for the cursor read-out">
+    <option value="nztm">NZTM</option>
+    <option value="nzmg">NZMG</option>
+    <option value="niyg">Yard Grid NI</option>
+    <option value="siyg">Yard Grid SI</option>
+    <option value="wgs">Lat/Long</option>
+    <option value="utm59">UTM 59S</option>
+  </select>
+  <span id="coords-val">— , —</span>
+</div>
 
 <div id="instructions">Click anywhere on the map to find imagery</div>
 
@@ -1079,19 +1110,94 @@ const toWGS84 = (e, n)     => proj4('EPSG:2193', 'EPSG:4326', [e, n]);
 
 let _lastCursor = null;   // [lng, lat] of the last mousemove
 
-// Cursor read-out — NZTM2000 (EPSG:2193), whole metres. The bar sits in the
+// Cursor read-out in whichever system is selected. The bar sits in the
 // selector stack and is nudged down by positionCoordsBar() while the photo
 // fit panel is open, so this writes text only and never touches layout.
 function renderCoords() {
-  const bar = document.getElementById('coords-bar');
-  if (!bar) return;
-  if (!_lastCursor) { bar.textContent = 'NZTM  \u2014 , \u2014'; return; }
+  const val = document.getElementById('coords-val');
+  if (!val) return;
+  if (!_lastCursor) { val.textContent = '\u2014 , \u2014'; return; }
+  const [lng, lat] = _lastCursor;
+  const sys = COORD_SYSTEMS[currentCoordSys()];
   try {
-    const [E, N] = toNZTM(_lastCursor[0], _lastCursor[1]);
-    bar.textContent = `NZTM  E ${Math.round(E)}  N ${Math.round(N)}`;
+    if (!sys.def) {                       // plain geographic
+      val.textContent = `${lat.toFixed(6)}, ${lng.toFixed(6)}`;
+      return;
+    }
+    const [E, N] = proj4('EPSG:4326', sys.def, [lng, lat]);
+    if (!isFinite(E) || !isFinite(N)) { val.textContent = '\u2014 , \u2014'; return; }
+    val.textContent = `E ${Math.round(E)}  N ${Math.round(N)} ${sys.unit}`;
+    if (sys.latMin !== undefined && (lat < sys.latMin || lat > sys.latMax)) {
+      const note = document.createElement('span');
+      note.className = 'outside';
+      note.textContent = '  outside grid';
+      val.appendChild(note);
+    }
   } catch (e) {
-    bar.textContent = 'NZTM  \u2014 , \u2014';
+    val.textContent = '\u2014 , \u2014';
   }
+}
+
+(function initCoordSys() {
+  const sel = document.getElementById('coord-sys');
+  if (!sel) return;
+  try {
+    const saved = localStorage.getItem(COORD_SYS_KEY);
+    if (saved && COORD_SYSTEMS[saved]) sel.value = saved;
+  } catch (e) { /* storage blocked; NZTM it is */ }
+  sel.addEventListener('change', () => {
+    try { localStorage.setItem(COORD_SYS_KEY, sel.value); } catch (e) {}
+    renderCoords();
+  });
+})();
+
+// ── Coordinate systems for the cursor read-out ───────────────────────
+// NZGD49 to WGS84, seven parameters. The rotation SIGNS are the ones proj4
+// wants (Position Vector), which are NOT what epsg.io prints for these
+// codes: checked against Esri's projection engine on a known point, these
+// land 0.73 m out while the printed signs land 34.5 m out. Do not "fix"
+// them to match epsg.io.
+//
+// That residual 0.73 m is the difference between this seven-parameter
+// transformation and the distortion grid LINZ publishes. It is irrelevant
+// against maps drawn to about 20 m, but it is why these read-outs are for
+// finding a place on an old sheet, not for survey work.
+const NZGD49_SHIFT = '+towgs84=59.47,-5.04,187.44,0.47,-0.1,1.024,-4.5993';
+const YARD = 0.914398414616029;      // British yard (Sears 1922), in metres
+
+proj4.defs('NZMG',
+  '+proj=nzmg +lat_0=-41 +lon_0=173 +x_0=2510000 +y_0=6023150 ' +
+  '+ellps=intl ' + NZGD49_SHIFT + ' +units=m +no_defs');
+// The NZMS 1 yard grids. x_0/y_0 are metres even though the grid reads in
+// yards, because to_meter converts on the way out.
+proj4.defs('NIYG',
+  '+proj=tmerc +lat_0=-39 +lon_0=175.5 +k=1 ' +
+  `+x_0=${300000 * YARD} +y_0=${400000 * YARD} ` +
+  '+ellps=intl ' + NZGD49_SHIFT + ` +to_meter=${YARD} +no_defs`);
+proj4.defs('SIYG',
+  '+proj=tmerc +lat_0=-44 +lon_0=171.5 +k=1 ' +
+  `+x_0=${500000 * YARD} +y_0=${500000 * YARD} ` +
+  '+ellps=intl ' + NZGD49_SHIFT + ` +to_meter=${YARD} +no_defs`);
+proj4.defs('UTM59S',
+  '+proj=utm +zone=59 +south +datum=WGS84 +units=m +no_defs');
+
+// Each grid was only ever drawn for its own island; a yard reference taken
+// outside that is arithmetically fine and practically meaningless, so say so
+// rather than print a number nobody can use. Bands overlap across Cook
+// Strait, where both sheets exist.
+const COORD_SYSTEMS = {
+  nztm:  { label: 'NZTM',  def: 'EPSG:2193', unit: 'm' },
+  nzmg:  { label: 'NZMG',  def: 'NZMG',      unit: 'm' },
+  niyg:  { label: 'NIYG',  def: 'NIYG',      unit: 'yd', latMin: -41.6, latMax: -34.0 },
+  siyg:  { label: 'SIYG',  def: 'SIYG',      unit: 'yd', latMin: -47.5, latMax: -40.4 },
+  wgs:   { label: 'WGS84', def: null },
+  utm59: { label: '59S',   def: 'UTM59S',    unit: 'm' },
+};
+const COORD_SYS_KEY = 'imagery.coordSys';
+
+function currentCoordSys() {
+  const sel = document.getElementById('coord-sys');
+  return (sel && COORD_SYSTEMS[sel.value]) ? sel.value : 'nztm';
 }
 
 // Master FGB — single file containing all 621,728 imagery sheets across NZ.
