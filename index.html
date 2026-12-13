@@ -66,6 +66,10 @@ window._zstdReady = new Promise((resolve, reject) => {
     --muted:    #6b7280;
     --danger:   #ff6b47;
     --panel-w:  420px;
+    /* How far the floating map controls sit in from the right edge. Kept in
+       step with the results panel by syncMapControls, so they are never
+       stranded underneath it. */
+    --controls-offset: 0px;
   }
 
   html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
@@ -317,12 +321,16 @@ window._zstdReady = new Promise((resolve, reject) => {
   }
   #instructions.hidden { opacity: 0; pointer-events: none; }
 
+  /* The three floating controls are laid out from the right edge in one
+     run — 16px in, then 8px gaps — and all slide together with the panel.
+     The easing matches #panel's so they travel with it rather than after. */
   #config-btn {
-    position: fixed; top: 16px; right: 24px; z-index: 15;
-    width: 36px; height: 36px; border-radius: 5px;
+    position: fixed; top: 16px; right: calc(var(--controls-offset) + 16px); z-index: 15;
+    width: 40px; height: 40px; border-radius: 5px;
     background: rgba(10,12,15,0.85); border: 1px solid var(--border);
     cursor: pointer; color: var(--muted); display: flex; align-items: center; justify-content: center;
-    backdrop-filter: blur(8px); transition: all 0.15s;
+    backdrop-filter: blur(8px);
+    transition: color 0.15s, border-color 0.15s, right 0.4s cubic-bezier(0.16,1,0.3,1);
   }
   #config-btn:hover { color: var(--text); border-color: rgba(255,255,255,0.15); }
 
@@ -569,24 +577,26 @@ window._zstdReady = new Promise((resolve, reject) => {
 
   /* Custom compass */
   #compass {
-    position: fixed; top: 16px; right: 56px; z-index: 15;
-    width: 38px; height: 38px; cursor: pointer;
+    position: fixed; top: 16px; right: calc(var(--controls-offset) + 64px); z-index: 15;
+    width: 46px; height: 46px; cursor: pointer;
     background: rgba(10,12,15,0.92); border: 1px solid var(--border);
     border-radius: 50%; backdrop-filter: blur(10px);
     display: flex; align-items: center; justify-content: center;
-    transition: border-color 0.2s;
+    transition: border-color 0.2s, right 0.4s cubic-bezier(0.16,1,0.3,1);
   }
   #compass:hover { border-color: var(--accent2); }
   /* 3D terrain toggle — same chip as the compass, one slot to its left */
   #terrain-toggle {
-    position: fixed; top: 16px; right: 100px; z-index: 15;
-    width: 38px; height: 38px; cursor: pointer;
+    position: fixed; top: 16px; right: calc(var(--controls-offset) + 118px); z-index: 15;
+    width: 46px; height: 46px; cursor: pointer;
     background: rgba(10,12,15,0.92); border: 1px solid var(--border);
     border-radius: 50%; backdrop-filter: blur(10px);
     display: flex; align-items: center; justify-content: center;
-    font-family: monospace; font-size: 12px; font-weight: 800;
+    font-family: monospace; font-size: 14px; font-weight: 800;
     letter-spacing: 0.5px; color: rgba(255,255,255,0.55);
-    user-select: none; transition: border-color 0.2s, color 0.2s, background 0.2s;
+    user-select: none;
+    transition: border-color 0.2s, color 0.2s, background 0.2s,
+                right 0.4s cubic-bezier(0.16,1,0.3,1);
   }
   #terrain-toggle:hover { border-color: var(--accent2); color: #fff; }
   #terrain-toggle.on {
@@ -907,7 +917,7 @@ window._zstdReady = new Promise((resolve, reject) => {
 <div id="terrain-toggle" title="3D terrain — tilt the map and drape sheets over the land">3D</div>
 
 <div id="compass" title="Click to reset bearing">
-  <svg id="compass-arrow" width="20" height="20" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg">
+  <svg id="compass-arrow" width="26" height="26" viewBox="0 0 20 20" xmlns="http://www.w3.org/2000/svg">
     <polygon points="10,2 13,10 10,8 7,10" fill="#e8ff47"/>
     <polygon points="10,18 13,10 10,12 7,10" fill="rgba(255,255,255,0.25)"/>
     <text x="10" y="17.5" text-anchor="middle" font-size="5.5" font-weight="800" fill="#e8ff47" font-family="monospace" letter-spacing="0">N</text>
@@ -2490,10 +2500,9 @@ function appendPhotoCard(feature, index, target, superseded) {
     <div class="card-header">
       <div class="card-index" style="background:var(--accent2)">${index}</div>
       <div class="card-info">
-        <div class="card-layer">${hasCommunityFit(props.asset_id)
-          ? `<span class="fit-star"
-               title="Georeferenced by the community — opens already placed"
-               >&#9733;</span>` : ''}<span>${escHtml(label)}</span></div>
+        <div class="card-layer"${hasCommunityFit(props.asset_id)
+          ? ` title="${COMMUNITY_FIT_TITLE}"` : ''}>${hasCommunityFit(props.asset_id)
+          ? `<span class="fit-star">&#9733;</span>` : ''}<span>${escHtml(label)}</span></div>
         <div class="card-feat">${escHtml(props.asset_id || '')}</div>
         ${superseded ? `<div class="photo-meta sup-badge"
           title="This survey is also published as georeferenced imagery">
@@ -2983,6 +2992,34 @@ function startNudge(ev) {
   }, NUDGE_FIRST_DELAY);
 }
 
+// ── Floating controls follow the results panel ───────────────────────
+// The panel is fixed to the right edge and resizable, so a control pinned
+// to that edge ends up underneath it. Rather than patch every place that
+// opens, closes or drags the panel, watch the panel itself: the class
+// observer catches open and close, the size observer catches a resize
+// drag, and both feed the one offset the controls are positioned from.
+
+function syncMapControls() {
+  const panel = document.getElementById('panel');
+  const open = panel && panel.classList.contains('open');
+  let offset = open ? Math.round(panel.getBoundingClientRect().width) : 0;
+  // On a narrow window the panel can be most of the screen; never push the
+  // controls off the left edge chasing it.
+  offset = Math.max(0, Math.min(offset, window.innerWidth - 190));
+  document.documentElement.style.setProperty('--controls-offset', offset + 'px');
+}
+
+(function watchPanelForControls() {
+  const panel = document.getElementById('panel');
+  if (!panel) return;
+  new MutationObserver(syncMapControls)
+    .observe(panel, { attributes: true, attributeFilter: ['class', 'style'] });
+  if (window.ResizeObserver) new ResizeObserver(syncMapControls).observe(panel);
+  window.addEventListener('resize', syncMapControls);
+  syncMapControls();
+})();
+
+
 document.querySelectorAll('#fit-panel [data-nudge]').forEach(btn => {
   btn.addEventListener('pointerdown', startNudge);
   for (const ev of ['pointerup', 'pointercancel', 'pointerleave'])
@@ -3000,6 +3037,8 @@ window.addEventListener('blur', stopNudge);
 
 const FIT_API   = 'https://y2dw2b44mnq4nrcjoqxkluopyq0baihc.lambda-url.ap-southeast-2.on.aws/';
 const FIT_STORE = '/fits/';      // same-origin, cached by CloudFront
+
+const COMMUNITY_FIT_TITLE = 'Georeferenced by community member';
 
 let _communityFits = null;       // Set of asset ids, loaded once per session
 
@@ -3037,9 +3076,11 @@ function markCommunityCards(root) {
     if (!title) return;
     const star = document.createElement('span');
     star.className = 'fit-star';
-    star.title = 'Georeferenced by the community — opens already placed';
     star.innerHTML = '&#9733;';
     title.insertBefore(star, title.firstChild);
+    // The tooltip goes on the whole title row, not just the star: the star
+    // is a few pixels wide and nobody hunts for it to find out what it means.
+    title.title = COMMUNITY_FIT_TITLE;
   });
 }
 
