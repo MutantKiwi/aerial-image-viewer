@@ -102,6 +102,40 @@ the same map plus historic survey photographs. Everything else on this page work
 <p>The compass closes automatically after loading. Press <span class="kbd">Esc</span> or click outside to dismiss.</p>
 <div class="tip">All compass navigation stays within the same series — resolution, date and sensor are always consistent across adjacent tiles.</div>
 
+<h2>Cursor Coordinates</h2>
+<p>The bar under the basemap selector follows the mouse across the map and reports where the
+cursor is. It reads <strong>NZTM</strong> &mdash; New Zealand Transverse Mercator 2000, on
+NZGD2000 &mdash; in whole metres, which is the current national standard.</p>
+
+<h3>Other coordinate systems <span class="beta">Beta</span></h3>
+<p>The small dropdown at the left of the bar switches what it reports. Your choice is
+remembered for next time.</p>
+
+<table>
+  <tr><th>System</th><th>Reads in</th><th>What it is for</th></tr>
+  <tr><td>NZTM</td><td>metres</td><td>The default, and the current national standard</td></tr>
+  <tr><td>NZMG</td><td>metres</td><td>New Zealand Map Grid, printed on NZMS 260 and other pre-2001 sheets</td></tr>
+  <tr><td>Yard Grid NI</td><td><strong>yards</strong></td><td>The North Island yard grid drawn on NZMS 1</td></tr>
+  <tr><td>Yard Grid SI</td><td><strong>yards</strong></td><td>The South Island yard grid drawn on NZMS 1</td></tr>
+  <tr><td>Lat/Long</td><td>degrees</td><td>Decimal latitude and longitude on WGS84</td></tr>
+  <tr><td>UTM 59S</td><td>metres</td><td>UTM zone 59 south on WGS84</td></tr>
+</table>
+
+<div class="tip"><strong>The yard grids really are in yards.</strong> They are the grids
+printed on the 1:63360 NZMS 1 sheets, so a reference read off a 1950s map can be typed
+straight in, but a figure that looks like an easting in metres is nothing of the sort. The
+bar labels its units for that reason.</div>
+
+<div class="tip">Each yard grid was only ever drawn for its own island. Pick the wrong one
+and the read-out says <strong>outside grid</strong> rather than printing a number that means
+nothing &mdash; the two overlap across Cook Strait, where sheets on both grids exist.</div>
+
+<div class="tip"><strong>How exact is it?</strong> NZTM, Lat/Long and UTM involve no change of
+datum and are exact. NZMG and the two yard grids sit on the older NZGD49 datum, reached here
+through a seven-parameter transformation, which lands within about two metres of the
+conversion Toit&#363; Te Whenua publishes. That is ample for finding a place on a sheet drawn
+to roughly twenty metres, and not the tool for survey work.</div>
+
 <h2>Sharing</h2>
 <p>Two ways to share what you're looking at:</p>
 <table>
