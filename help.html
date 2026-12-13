@@ -194,7 +194,9 @@ going back to the 1930s — decades earlier than the oldest LINZ imagery.</p>
 at the top left to switch between <em>Aerial Imagery</em> and <em>Retrolens Historic
 Photos</em>.</div></div>
 <div class="step"><div class="step-num">2</div><div>Click the map as usual. Results now show
-photo thumbnails — click one for a full-size view.</div></div>
+photo thumbnails — click one for a full-size view. A green
+<span style="color:#4ade80">&#9733;</span> in front of a title means somebody has already
+positioned that photo on the map for everyone.</div></div>
 <div class="step"><div class="step-num">3</div><div>Open a photo on the map to position it
 over the ground (see below).</div></div>
 
@@ -204,19 +206,49 @@ every way, and showing both just clutters the list.</div>
 
 <h2>Georeferencing a Photo <span class="beta">Beta</span></h2>
 <p>A Retrolens scan is just a photograph: it has no idea where it belongs on the map. The
-viewer makes a first guess from the flight record — the camera position, altitude and
-focal length — which usually lands close. You then drag it into place by hand.</p>
+viewer puts it somewhere sensible to start with, and you drag it into place from there.</p>
+
+<p>The starting position comes from the survey record: the frame size and scale give the
+patch of ground the photo covers, and the bearing between neighbouring photo centres in the
+same run gives the direction the aircraft was flying, so the frame is turned to match.
+Treat it as a starting point rather than a near miss — expect to move, turn and stretch it.</p>
 
 <div class="step"><div class="step-num">1</div><div>Open a photo on the map. A panel appears
 at the bottom with the photo's name.</div></div>
 <div class="step"><div class="step-num">2</div><div><strong>Drag the corner dots</strong> to
 stretch the image, or the <strong>square handle</strong> in the middle to move the whole
-thing. The buttons rotate, enlarge and shrink it in small steps.</div></div>
+thing. The <strong>&#8634;</strong> <strong>&#8635;</strong> <strong>+</strong>
+<strong>&minus;</strong> buttons nudge it: a click is one small step, and
+<strong>holding the button down</strong> keeps going — rotation speeds up after a moment,
+so a quarter turn takes about a second rather than ninety clicks.</div></div>
 <div class="step"><div class="step-num">3</div><div>Drop the <strong>Opacity</strong> slider
 to around half so you can see the ground underneath while you line up roads, coastline or
 river bends.</div></div>
 <div class="step"><div class="step-num">4</div><div>Click <strong>Save fit</strong>. Your
-positioning is remembered for that photo and comes back next time you open it.</div></div>
+positioning is remembered for that photo and comes back next time you open it — in
+<em>this browser only</em>.</div></div>
+<div class="step"><div class="step-num">5</div><div>Click
+<strong><span style="color:#4ade80">&#9733;</span> Register</strong> to share it. See below.
+</div></div>
+
+<h3>Sharing a fit with everyone <span class="beta">Beta</span></h3>
+<p>Two buttons sit side by side and they do different things. <strong>Save fit</strong> keeps
+your positioning in your own browser, where clearing site data loses it and nobody else ever
+sees it. <strong><span style="color:#4ade80">&#9733;</span> Register</strong> publishes it, so
+the next person to open that photo finds it already in place.</p>
+
+<p>A registered photo carries a green <span style="color:#4ade80">&#9733;</span> in front of
+its title in the results list, so you can see at a glance which ones somebody has already
+done. Hovering the title says who put it there — a community member.</p>
+
+<div class="tip">Your own saved fit always wins. If you have positioned a photo yourself,
+opening it gives you your version, not the registered one, and registering never overwrites
+what you have locally.</div>
+
+<div class="tip"><strong>Anyone can register, and the most recent one stands.</strong> There
+is no sign-in and no review: if two people register the same photo, the later one is what
+everybody sees. It is a shared noticeboard rather than an archive of record — treat a star as
+"somebody has had a go at this", not as a guarantee.</div>
 
 <h3>Getting it out of the browser</h3>
 <table>
@@ -224,7 +256,7 @@ positioning is remembered for that photo and comes back next time you open it.</
   <tr><td>World file</td><td>A <code>.jgw</code> and <code>.prj</code> to sit alongside the full-size JPG. Most GIS software reads this pair automatically</td></tr>
   <tr><td>QGIS points</td><td>A points file for the QGIS Georeferencer — the exact option, see below</td></tr>
   <tr><td>GDAL</td><td>Copies a ready-made command to your clipboard for building a proper GeoTIFF</td></tr>
-  <tr><td>Reset</td><td>Back to the original guess from the flight record</td></tr>
+  <tr><td>Reset</td><td>Back to the starting position the viewer worked out from the survey record</td></tr>
 </table>
 
 <div class="tip"><strong>World file or QGIS points?</strong> A world file can only describe a
@@ -239,9 +271,37 @@ not survey grade. Stretching a photo by its four corners cannot undo lens distor
 tilt, or the way hills lean towards or away from the camera. Expect a good fit on flat ground
 and visible drift in steep country. Treat it as a careful overlay, not a measurement.</div>
 
-<div class="tip">Saved fits live in your own browser, so clearing site data loses them. They do
-travel in a <strong>Save Project</strong> link, which is the way to send a positioned photo to
-someone else — and opening their link will not disturb any fits of your own.</div>
+<div class="tip">A fit you only <strong>save</strong> lives in your own browser, so clearing site
+data loses it. There are two ways to get one out: <strong><span style="color:#4ade80">&#9733;</span>
+Register</strong> it for everyone, or send a <strong>Save Project</strong> link, which carries
+your positioned photos to one person without publishing anything. Opening somebody's project
+link will not disturb any fits of your own.</div>
+
+<h2>3D Terrain <span class="beta">Beta</span></h2>
+<p>The <strong>3D</strong> button at the top right, next to the compass, tilts the map and
+drapes everything on the shape of the land — the basemap, your loaded sheets, and any historic
+photo you have positioned. Elevation comes from Toit&#363; Te Whenua's national model.</p>
+
+<div class="step"><div class="step-num">1</div><div>Click <strong>3D</strong>. The map tilts
+and the land takes on relief. Click it again to go back to flat.</div></div>
+<div class="step"><div class="step-num">2</div><div><strong>Right-drag</strong>, or hold
+<strong>Ctrl</strong> and drag, to swing the camera around and change how steeply you are
+looking.</div></div>
+<div class="step"><div class="step-num">3</div><div>Click the <strong>compass</strong> to
+point north again.</div></div>
+
+<div class="tip">Hill shading is added on basemaps that do not already draw their own, which
+is what makes the historic topographic maps read as terrain rather than as a flat sheet. On
+the LINZ topographic basemaps, which shade themselves, nothing extra is added.</div>
+
+<div class="tip">This is a national elevation model, not a survey. It gives you the shape of
+a valley and how a photo drapes across it; it is not the tool for measuring a height. Steep
+country is also where a four-corner photo fit drifts most, so a draped historic photo will
+look convincing on flat ground and wander on a hillside.</div>
+
+<div class="tip">Tilting means the map draws far more ground than it does flat, so expect more
+data and more work for your graphics card. Looking out towards the horizon currently leaves a
+dark wedge above the land — there is no sky drawn yet.</div>
 
 <h2>Basemaps</h2>
 <p>Pick a basemap from the dropdown under the search box. There are two groups: the
