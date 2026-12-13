@@ -274,8 +274,10 @@ window._zstdReady = new Promise((resolve, reject) => {
   }
   .src-linz { background: var(--accent); color: #12151a; }
   .src-retro { background: var(--accent2); color: #12151a; }
+  .src-topo { background: var(--accent3); color: #04140b; }
   .region-group-name.linz  { color: var(--accent); }
   .region-group-name.retro { color: var(--accent2); }
+  .region-group-name.topo  { color: var(--accent3); }
   .card-feat { font-family: 'Consolas', 'SF Mono', monospace; font-size: 10px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .card-chevron { color: var(--muted); transition: transform 0.25s; flex-shrink: 0; }
   .result-card.expanded .card-chevron { transform: rotate(180deg); }
@@ -915,6 +917,7 @@ window._zstdReady = new Promise((resolve, reject) => {
   <select id="dataset-select" title="Dataset">
     <option value="imagery" selected>Dataset: Aerial Imagery</option>
     <option value="retrolens">Dataset: Retrolens Historic Photos</option>
+    <option value="topo">Dataset: Topographic Maps</option>
   </select>
 </div>
 
@@ -1207,6 +1210,10 @@ function currentCoordSys() {
 const DATASETS = {
   imagery:   'https://imagery.mutant.kiwi/all_imagery.fgb',
   retrolens: 'https://imagery.mutant.kiwi/all_retrolens.fgb',
+  // 5,849 historic NZMS topographic and cadastral sheets across 58 series,
+  // built from the Source.coop STAC. Same schema; the COGs are held in the
+  // grid each series was drawn on rather than NZTM — see cogCrs().
+  topo:      'https://imagery.mutant.kiwi/all_topographic.fgb',
 };
 
 let currentDataset = 'imagery';
@@ -1228,6 +1235,13 @@ function _seriesKeyOf(props) {
 function isPhotoFeature(props) {
   return !!(props && (props.asset_url_thumb ||
             /\.jpe?g($|\?)/i.test(props.asset_url_image || '')));
+}
+
+// A scanned map sheet rather than photography. Keyed off a property the
+// topographic index carries and the other two do not, so a merged list
+// still sorts itself out per feature.
+function isTopoFeature(props) {
+  return !!(props && props.series_title);
 }
 
 // ── Retrolens photos superseded by georeferenced COGs ────────────────────
@@ -1847,12 +1861,17 @@ if (_terrainBtn) {
 // out of the region where it diverges.
 const PITCH_CLAMP_MAX = 0.55;    // never discard more than the top 55%
 
-function viewportNZTM() {
+function viewportIn(def) {
+  // def is a proj4 definition name, or null/undefined for NZTM. The
+  // historic map sheets are held in their own grids (NZMG, and the two
+  // yard grids), and the read window has to be computed in the grid the
+  // pixels are actually indexed by — see cogCrs().
+  const fwd = def ? ((lng, lat) => proj4('EPSG:4326', def, [lng, lat])) : toNZTM;
   const pitch = map.getPitch();
   if (pitch < 1) {
     const b = map.getBounds();
-    const [minE, minN] = toNZTM(b.getWest(), b.getSouth());
-    const [maxE, maxN] = toNZTM(b.getEast(), b.getNorth());
+    const [minE, minN] = fwd(b.getWest(), b.getSouth());
+    const [maxE, maxN] = fwd(b.getEast(), b.getNorth());
     return { minE, minN, maxE, maxN };
   }
   const c = map.getCanvas();
@@ -1865,17 +1884,61 @@ function viewportNZTM() {
   for (const [x, y] of [[0, yTop], [W, yTop], [0, H], [W, H]]) {
     const ll = map.unproject([x, y]);
     if (!isFinite(ll.lng) || !isFinite(ll.lat)) continue;
-    const [e, n] = toNZTM(ll.lng, ll.lat);
+    const [e, n] = fwd(ll.lng, ll.lat);
     es.push(e); ns.push(n);
   }
   if (es.length < 2) {           // degenerate — fall back to the plain box
     const b = map.getBounds();
-    const [minE, minN] = toNZTM(b.getWest(), b.getSouth());
-    const [maxE, maxN] = toNZTM(b.getEast(), b.getNorth());
+    const [minE, minN] = fwd(b.getWest(), b.getSouth());
+    const [maxE, maxN] = fwd(b.getEast(), b.getNorth());
     return { minE, minN, maxE, maxN };
   }
   return { minE: Math.min(...es), minN: Math.min(...ns),
            maxE: Math.max(...es), maxN: Math.max(...ns) };
+}
+
+function viewportNZTM() { return viewportIn(null); }
+
+// ── A COG's own grid ─────────────────────────────────────────────────────────
+// LINZ orthophotography is NZTM, so the viewer long assumed every COG was.
+// The historic topographic sheets are not: they are held in the grid they
+// were drawn on — NZGD49 / New Zealand Map Grid, or one of the two yard
+// grids — and a sheet read as though it were NZTM lands hundreds of
+// kilometres away. geotiff.js exposes the GeoTIFF's own projection key, so
+// the file is asked rather than assumed.
+//
+// Pixel space maps linearly onto the image's OWN grid, not onto NZTM, so the
+// read window is computed in that grid and only the four corners that place
+// the result are converted to WGS84. MapLibre's image source takes an
+// arbitrary quad, so the slight rotation between the two grids is carried
+// properly instead of being flattened into a shifted rectangle.
+const COG_CRS_BY_EPSG = {
+  2193:  null,       // NZTM2000 — the common case, no conversion
+  27200: 'NZMG',     // NZGD49 / New Zealand Map Grid
+  27291: 'NIYG',     // NZGD49 / North Island Yard Grid
+  27292: 'SIYG',     // NZGD49 / South Island Yard Grid
+  32759: 'UTM59S',   // WGS84 / UTM zone 59S
+  4326:  'EPSG:4326',
+};
+
+function cogCrs(image) {
+  let code = null;
+  try {
+    const gk = image.getGeoKeys ? image.getGeoKeys() : image.geoKeys;
+    code = gk && (gk.ProjectedCSTypeGeoKey || gk.GeographicTypeGeoKey);
+  } catch (_) { /* fall through to the NZTM assumption */ }
+  if (!code) return null;
+  if (Object.prototype.hasOwnProperty.call(COG_CRS_BY_EPSG, code)) {
+    return COG_CRS_BY_EPSG[code];
+  }
+  console.warn('COG declares EPSG:' + code + ', which this viewer has no ' +
+               'definition for — placing it as NZTM, which will be wrong.');
+  return null;
+}
+
+// Convert from a COG's own grid back to WGS84. null means it is already NZTM.
+function crsToWGS84(def) {
+  return def ? ((x, y) => proj4(def, 'EPSG:4326', [x, y])) : toWGS84;
 }
 
 
@@ -2178,7 +2241,8 @@ function _renderResults(features) {
     // LINZ imagery and scanned Retrolens photos, and each heading should
     // name exactly one archive.
     const p     = f.properties || {};
-    const src   = isPhotoFeature(p) ? 'retro' : 'linz';
+    const src   = isTopoFeature(p) ? 'topo'
+                : isPhotoFeature(p) ? 'retro' : 'linz';
     const key   = (r === 'new-zealand' && title.includes('satellite'))
                     ? '__satellite__' : src + '::' + r;
     if (!groups.has(key)) groups.set(key, []);
@@ -2199,13 +2263,21 @@ function _renderResults(features) {
   });
 
   // Returns { tag, tagClass, nameClass, text } for a group heading.
-  function groupLabel(key) {
+  function groupLabel(key, sample) {
     if (key === '__satellite__') {
       return { tag: 'LINZ', tagClass: 'src-linz', nameClass: 'linz',
                text: 'NEW ZEALAND SATELLITE IMAGERY' };
     }
     const [src, region] = key.split('::');
     const name = (region || '').replace(/-/g, ' ').toUpperCase();
+    if (src === 'topo') {
+      // The series title already names the series and its scale
+      // ("NZMS 1 - Topographical Map 1:63,360"), which is more use as a
+      // heading than the series index repeated above every group.
+      const p = (sample && sample.properties) || {};
+      return { tag: 'NZMS', tagClass: 'src-topo', nameClass: 'topo',
+               text: (p.series_title || name).toUpperCase() };
+    }
     return src === 'retro'
       ? { tag: 'RETROLENS', tagClass: 'src-retro', nameClass: 'retro',
           text: name + ' HISTORIC PHOTOS' }
@@ -2219,7 +2291,7 @@ function _renderResults(features) {
     group.className = 'region-group';
     const header = document.createElement('div');
     header.className = 'region-group-header';
-    const gl = groupLabel(key);
+    const gl = groupLabel(key, regionFeatures[0]);
     header.innerHTML = `
       <span class="src-tag ${gl.tagClass}">${gl.tag}</span>
       <span class="region-group-name ${gl.nameClass}">${escHtml(gl.text)}</span>
@@ -2345,7 +2417,9 @@ function appendCard(feature, index, container) {
   const bmName = basemapsLayerFor(props);
 
   // Metadata rows shown in the expanded card body
-  const SHOW_KEYS = ['region', 'year', 'asset_id', 'title_unicode'];
+  const SHOW_KEYS = isTopoFeature(props)
+    ? ['sheet', 'sheet_name', 'year', 'scale', 'series_name', 'asset_id']
+    : ['region', 'year', 'asset_id', 'title_unicode'];
   const metaKeys  = SHOW_KEYS.filter(k => props[k] != null && props[k] !== '');
 
   const existingMsg = resultsEl.querySelector('.state-msg');
@@ -3955,14 +4029,17 @@ async function loadCogOnMap(url, label, assetId, titleUnicode, seriesKey, year) 
     const imageCount = await tiff.getImageCount();
     tiff._imageCount = imageCount; // cache for overview selection
     const image = await tiff.getImage(0); // full-res image for bbox + metadata
+    // Bounds are in the image's OWN grid, which is not always NZTM.
+    const crsDef = cogCrs(image);
+    const fromCog = crsToWGS84(crsDef);
     const [minE, minN, maxE, maxN] = image.getBoundingBox();
-    const [swLng, swLat] = toWGS84(minE, minN);
-    const [nwLng, nwLat] = toWGS84(minE, maxN);
-    const [neLng, neLat] = toWGS84(maxE, maxN);
-    const [seLng, seLat] = toWGS84(maxE, minN);
+    const [swLng, swLat] = fromCog(minE, minN);
+    const [nwLng, nwLat] = fromCog(minE, maxN);
+    const [neLng, neLat] = fromCog(maxE, maxN);
+    const [seLng, seLat] = fromCog(maxE, minN);
     const { sourceId, layerId } = _cogIds(url);
 
-    const entry = { tiff, image, minE, minN, maxE, maxN, label, url,
+    const entry = { tiff, image, minE, minN, maxE, maxN, label, url, crsDef,
                     assetId: assetId,
                     titleUnicode: titleUnicode,
                     seriesKey: seriesKey || ('coll:' + (titleUnicode || '')),
@@ -4275,9 +4352,11 @@ async function renderOneCog(cog) {
     const vpW = map.getCanvas().width;
     const vpH = map.getCanvas().height;
 
-    // Pitch-aware: see viewportNZTM. At pitch 0 this is map.getBounds().
+    // Pitch-aware: see viewportIn. At pitch 0 this is map.getBounds().
+    // Computed in the COG's own grid, since the window maths below is in
+    // pixel space and pixels are linear in that grid, not in NZTM.
     const { minE: vpMinE, minN: vpMinN,
-            maxE: vpMaxE, maxN: vpMaxN } = viewportNZTM();
+            maxE: vpMaxE, maxN: vpMaxN } = viewportIn(cog.crsDef);
 
     const intMinE = Math.max(vpMinE, cog.minE), intMinN = Math.max(vpMinN, cog.minN);
     const intMaxE = Math.min(vpMaxE, cog.maxE), intMaxN = Math.min(vpMaxN, cog.maxN);
@@ -4362,10 +4441,14 @@ async function renderOneCog(cog) {
     if (cog._blobUrl) URL.revokeObjectURL(cog._blobUrl);
     cog._blobUrl = blobUrl;
 
-    const [intSwLng, intSwLat] = toWGS84(intMinE, intMinN);
-    const [intNwLng, intNwLat] = toWGS84(intMinE, intMaxN);
-    const [intNeLng, intNeLat] = toWGS84(intMaxE, intMaxN);
-    const [intSeLng, intSeLat] = toWGS84(intMaxE, intMinN);
+    // Back to WGS84 from the COG's own grid for placement. Four corners, not
+    // a bounding box: for a sheet on one of the old grids the quad is very
+    // slightly rotated against NZTM, and the image source honours that.
+    const fromCog = crsToWGS84(cog.crsDef);
+    const [intSwLng, intSwLat] = fromCog(intMinE, intMinN);
+    const [intNwLng, intNwLat] = fromCog(intMinE, intMaxN);
+    const [intNeLng, intNeLat] = fromCog(intMaxE, intMaxN);
+    const [intSeLng, intSeLat] = fromCog(intMaxE, intMinN);
     if (token !== cog.token) return;
 
     const coords = [[intNwLng,intNwLat],[intNeLng,intNeLat],[intSeLng,intSeLat],[intSwLng,intSwLat]];
@@ -5064,7 +5147,8 @@ document.getElementById('dataset-select').onchange = (e) => {
   closePhoto();
   if (currentDataset === 'imagery') loadCogSurveys();
   const names = { imagery: 'imagery',
-                  retrolens: 'historic photographs' };
+                  retrolens: 'historic photographs',
+                  topo: 'historic topographic maps' };
   document.getElementById('instructions').textContent =
     `Click anywhere on the map to find ${names[currentDataset] || 'data'}`;
 };
