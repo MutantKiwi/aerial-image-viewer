@@ -442,6 +442,13 @@ window._zstdReady = new Promise((resolve, reject) => {
     text-decoration: none; transition: color 0.15s;
   }
   .cog-bar-row-dl:hover { color: var(--accent2); }
+  .cog-bar-row-clip {
+    background: transparent; border: none; color: var(--muted); cursor: pointer;
+    font-size: 12px; padding: 2px 5px; border-radius: 3px; flex-shrink: 0;
+    line-height: 1; transition: color 0.15s;
+  }
+  .cog-bar-row-clip:hover { color: var(--accent2); }
+  .cog-bar-row-clip.on { color: var(--accent3); }
   .cog-bar-row-opacity {
     display: flex; align-items: center; gap: 5px; flex-shrink: 0;
   }
@@ -992,6 +999,9 @@ window._zstdReady = new Promise((resolve, reject) => {
   <div class="ctx-header" id="ctx-layer-name"></div>
   <div class="ctx-item" id="ctx-add-sheets">
     <span class="ctx-item-icon">✦</span> Add more sheets
+  </div>
+  <div class="ctx-item" id="ctx-clip-margins">
+    <span class="ctx-item-icon">&#9986;</span> <span id="ctx-clip-label">Clip margins</span>
   </div>
   <div class="ctx-item" id="ctx-share-image">
     <span class="ctx-item-icon">⤴</span> Share image link
@@ -3934,6 +3944,10 @@ function _updateCogBar() {
           value="${opPct}" data-layer-id="${escHtml(e.layerId)}" title="Opacity">
         <span class="cog-bar-row-opacity-label">${opPct}%</span>
       </div>
+      ${isWmts || !e.assetId
+        ? '<span class="cog-bar-row-clip" style="visibility:hidden">&#9986;</span>'
+        : `<button class="cog-bar-row-clip${e.clip ? ' on' : ''}" data-clip-url="${escHtml(url)}"
+             title="${e.clip ? 'Show the full sheet including margins' : 'Clip the sheet to its neatline'}">&#9986;</button>`}
       ${isWmts
         ? '<span class="cog-bar-row-dl" style="visibility:hidden">↓</span>'
         : `<a class="cog-bar-row-dl" href="#" data-dl-url="${escHtml(url)}" data-dl-name="${escHtml(_cogDownloadName(e))}" title="Download GeoTIFF">↓</a>`}
@@ -3943,6 +3957,9 @@ function _updateCogBar() {
 
   list.querySelectorAll('[data-remove-url]').forEach(btn => {
     btn.addEventListener('click', () => removeCogOverlay(btn.dataset.removeUrl));
+  });
+  list.querySelectorAll('[data-clip-url]').forEach(btn => {
+    btn.addEventListener('click', e => { e.stopPropagation(); toggleCogClip(btn.dataset.clipUrl); });
   });
   list.querySelectorAll('[data-dl-url]').forEach(a => {
     a.addEventListener('click', e => { e.preventDefault(); blobDownload(a.dataset.dlUrl, a.dataset.dlName); });
@@ -4044,6 +4061,10 @@ async function loadCogOnMap(url, label, assetId, titleUnicode, seriesKey, year) 
                     titleUnicode: titleUnicode,
                     seriesKey: seriesKey || ('coll:' + (titleUnicode || '')),
                     year: year || '',
+                    // Which index this sheet came from, so its neatline is
+                    // still findable after the dataset selector is changed.
+                    datasetUrl: fgbUrl(),
+                    clip: clipMarginsDefault(),
                     opacity: 0.9,
                     visible: true,
                     sourceId, layerId, token: 0, status: 'rendering',
@@ -4338,6 +4359,102 @@ async function readRastersLerc(tiff, image, opts) {
 //   rendering → done   (first successful render)
 //   rendering → error  (on exception)
 //   done → rendering   (re-render triggered by map move)
+// ── Clipping a sheet to its neatline ────────────────────────────────────────
+// A scanned map sheet is the whole sheet: legend, title block, adjoining-sheet
+// diagram and all. Butt two of them together and the margins sit between the
+// two map faces. The neatline — the printed border the map proper ends at — is
+// already in the index, because the STAC geometry IS the neatline rather than
+// the scan extent, so clipping needs no new data and no new service.
+//
+// The polygon is fetched from the index by asset_id, converted once into the
+// sheet's own grid (the space the pixel window maths works in), and cached.
+const _neatlineCache = new Map();   // asset_id -> rings in the sheet's grid
+
+// Assembling a run of sheets is the case where clipping matters, and nobody
+// wants to set it once per sheet, so the last choice is remembered and newly
+// opened sheets inherit it.
+const CLIP_KEY = 'imagery.clipMargins';
+function clipMarginsDefault() {
+  try { return localStorage.getItem(CLIP_KEY) === '1'; } catch (_) { return false; }
+}
+function setClipMarginsDefault(on) {
+  try { localStorage.setItem(CLIP_KEY, on ? '1' : '0'); } catch (_) {}
+}
+
+// Toggle one sheet, re-render it, and remember the choice for the next one.
+function toggleCogClip(url, force) {
+  const cog = _cogMap.get(url);
+  if (!cog) return;
+  cog.clip = force === undefined ? !cog.clip : !!force;
+  setClipMarginsDefault(cog.clip);
+  _updateCogBar();
+  renderOneCog(cog);
+}
+
+function _ringsOf(geom) {
+  if (!geom) return null;
+  if (geom.type === 'Polygon') return geom.coordinates;
+  if (geom.type === 'MultiPolygon') return geom.coordinates.flat();
+  return null;
+}
+
+async function neatlineFor(cog) {
+  if (cog.neatline !== undefined) return cog.neatline;
+  cog.neatline = null;                       // don't re-enter while fetching
+  if (!cog.assetId || cog.kind === 'wmts') return null;
+  const key = (cog.datasetUrl || fgbUrl()) + '|' + cog.assetId;
+  if (!_neatlineCache.has(key)) {
+    const lngs = [cog.nwLng, cog.neLng, cog.seLng, cog.swLng];
+    const lats = [cog.nwLat, cog.neLat, cog.seLat, cog.swLat];
+    const a = toNZTM(Math.min(...lngs), Math.min(...lats));
+    const b = toNZTM(Math.max(...lngs), Math.max(...lats));
+    const rect = { minX: Math.min(a[0], b[0]) - 100, minY: Math.min(a[1], b[1]) - 100,
+                   maxX: Math.max(a[0], b[0]) + 100, maxY: Math.max(a[1], b[1]) + 100 };
+    let rings = null;
+    try {
+      for await (const f of flatgeobuf.deserialize(cog.datasetUrl || fgbUrl(), rect)) {
+        if ((f.properties || {}).asset_id !== cog.assetId) continue;
+        rings = _ringsOf(f.geometry);
+        break;
+      }
+    } catch (err) { debugErr('Neatline lookup: ' + err.message); }
+    _neatlineCache.set(key, rings);
+  }
+  const nztm = _neatlineCache.get(key);
+  if (!nztm) return null;
+  // Index is NZTM; the render works in the sheet's own grid.
+  const toNative = cog.crsDef
+    ? (e, n) => proj4('EPSG:4326', cog.crsDef, toWGS84(e, n))
+    : (e, n) => [e, n];
+  cog.neatline = nztm.map(ring => ring.map(([e, n]) => toNative(e, n)));
+  return cog.neatline;
+}
+
+// Keep only what falls inside the neatline. Runs on the already-decoded
+// window, so it costs one polygon fill and leaves the pixels alone otherwise.
+// The transparency it introduces is what makes the existing alpha check
+// below choose PNG over JPEG — JPEG would flatten the margins to black.
+function _clipToNeatline(canvas, rings, intMinE, intMinN, intMaxE, intMaxN) {
+  const w = canvas.width, h = canvas.height;
+  const spanE = intMaxE - intMinE, spanN = intMaxN - intMinN;
+  if (!(spanE > 0 && spanN > 0)) return;
+  const ctx = canvas.getContext('2d');
+  ctx.save();
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.beginPath();
+  for (const ring of rings) {
+    ring.forEach(([x, y], i) => {
+      const px = (x - intMinE) / spanE * w;
+      const py = (intMaxN - y) / spanN * h;
+      if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py);
+    });
+    ctx.closePath();
+  }
+  ctx.fillStyle = '#000';
+  ctx.fill();
+  ctx.restore();
+}
+
 async function renderOneCog(cog) {
   if (!cog) return;
   // Skip if image not loaded yet (e.g. after basemap swap)
@@ -4419,6 +4536,22 @@ async function renderOneCog(cog) {
     const canvas = document.createElement('canvas');
     canvas.width = readW; canvas.height = readH;
     canvas.getContext('2d').putImageData(new ImageData(rgba, readW, readH), 0, 0);
+
+    if (cog.clip) {
+      const rings = await neatlineFor(cog);
+      if (token !== cog.token) return;
+      if (rings) {
+        _clipToNeatline(canvas, rings, intMinE, intMinN, intMaxE, intMaxN);
+        // The clip punched holes in rgba's copy on the canvas, not in rgba
+        // itself, so re-read before the alpha test below decides the format.
+        rgba.set(canvas.getContext('2d')
+                 .getImageData(0, 0, readW, readH).data);
+      } else if (!cog._clipWarned) {
+        cog._clipWarned = true;
+        debugInfo('No neatline in the index for ' + (cog.assetId || cog.label) +
+                  ' — margins left as they are');
+      }
+    }
 
     // Blob URL rather than dataURL — faster to encode, smaller in memory.
     //
@@ -4644,6 +4777,20 @@ function _showCogContextMenu(cogEntry, clientX, clientY) {
     // Defer so document click handler (which dismisses compass) fires first
     setTimeout(() => _showCompassForEntry(cogEntry, clientX, clientY), 10);
   };
+
+  // Wire up 'Clip margins' — only meaningful for a sheet with an index entry
+  const clipItem = document.getElementById('ctx-clip-margins');
+  const canClip = !!cogEntry.assetId && cogEntry.kind !== 'wmts';
+  clipItem.style.display = canClip ? '' : 'none';
+  if (canClip) {
+    document.getElementById('ctx-clip-label').textContent =
+      cogEntry.clip ? 'Show full sheet' : 'Clip margins';
+    clipItem.onclick = e => {
+      e.stopPropagation();
+      _dismissCtxMenu();
+      toggleCogClip(cogEntry.url);
+    };
+  }
 
   // Wire up 'Share image link'
   const shareImageBtn = document.getElementById('ctx-share-image');
