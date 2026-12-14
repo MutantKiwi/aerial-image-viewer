@@ -1284,6 +1284,28 @@ function fgbUrl() { return DATASETS[currentDataset] || DATASETS[DEFAULT_DATASET]
 // They are viewed, never draped on the map — the COG pipeline is bypassed.
 function isPhotoDataset() { return currentDataset === 'retrolens'; }
 
+// Compare strings the way a person reads numbered things: digit runs compare
+// as numbers, so NZMS 2 comes before NZMS 18, and a suffix sorts after the
+// bare number, so NZMS 159 comes before NZMS 159A. Plain string order gets
+// all of that wrong, because '18' < '2' as text.
+function naturalCompare(a, b) {
+  const ta = String(a == null ? '' : a).match(/\d+|\D+/g) || [];
+  const tb = String(b == null ? '' : b).match(/\d+|\D+/g) || [];
+  const n = Math.min(ta.length, tb.length);
+  for (let i = 0; i < n; i++) {
+    const x = ta[i], y = tb[i];
+    const xIsNum = /^\d/.test(x), yIsNum = /^\d/.test(y);
+    if (xIsNum && yIsNum) {
+      const d = parseInt(x, 10) - parseInt(y, 10);
+      if (d) return d;
+    } else {
+      const d = x.localeCompare(y);
+      if (d) return d;
+    }
+  }
+  return ta.length - tb.length;
+}
+
 // What the "Searching…" message counts. The imagery view merges the imagery
 // and Retrolens indexes, which is why its figure is the larger one.
 const DATASET_COUNTS = {
@@ -2332,8 +2354,23 @@ function _renderResults(features) {
     const rank = s => s === 'linz' ? 0 : 1;
     if (rank(sa) !== rank(sb)) return rank(sa) - rank(sb);
     if (sa !== sb) return sa.localeCompare(sb);
-    return (ra || '').localeCompare(rb || '');
+    // Natural order, not string order: the series are numbered, so a plain
+    // comparison files NZMS 159 and NZMS 177 ahead of NZMS 18 and NZMS 2.
+    return naturalCompare(ra, rb);
   });
+
+  // Within a map series, sheets in sheet order and each sheet's printings
+  // newest first. Aerial surveys have no sheet index and keep the order the
+  // index returned them in.
+  for (const [key, feats] of sorted) {
+    if (!key.startsWith('topo::')) continue;
+    feats.sort((x, y) => {
+      const d = naturalCompare((x.properties || {}).sheet, (y.properties || {}).sheet);
+      if (d) return d;
+      return (parseInt((y.properties || {}).year, 10) || 0) -
+             (parseInt((x.properties || {}).year, 10) || 0);
+    });
+  }
 
   // Returns { tag, tagClass, nameClass, text } for a group heading.
   function groupLabel(key, sample) {
