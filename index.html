@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Aerial Imagery Explorer</title>
+<title>Topographic &amp; Aerial Imagery Explorer</title>
 <link rel="icon" type="image/x-icon" href="https://imagery.mutant.kiwi/favicon.ico">
 
 <!-- MapLibre GL JS -->
@@ -860,8 +860,8 @@ window._zstdReady = new Promise((resolve, reject) => {
 <div id="header">
   <div style="display:flex;align-items:center;gap:14px;">
     <div>
-      <h1><span style="color:#ffffff;text-transform:none;letter-spacing:0.05em;font-weight:700">mutant.kiwi</span> Aerial Imagery Explorer</h1>
-      <div class="sub">621,728 sheets across all of New Zealand</div>
+      <h1><span style="color:#ffffff;text-transform:none;letter-spacing:0.05em;font-weight:700">mutant.kiwi</span> Topographic &amp; Aerial Imagery Explorer</h1>
+      <div class="sub">627,577 sheets across all of New Zealand</div>
     </div>
     <div style="display:flex;gap:8px;align-items:center;pointer-events:all;">
       <a href="https://github.com/MutantKiwi/aerial-image-viewer/" target="_blank" rel="noopener"
@@ -956,9 +956,9 @@ window._zstdReady = new Promise((resolve, reject) => {
 
 <div id="dataset-select-wrap">
   <select id="dataset-select" title="Dataset">
-    <option value="imagery" selected>Dataset: Aerial Imagery</option>
+    <option value="topo" selected>Dataset: Topographic Maps</option>
+    <option value="imagery">Dataset: Aerial Imagery</option>
     <option value="retrolens">Dataset: Retrolens Historic Photos</option>
-    <option value="topo">Dataset: Topographic Maps</option>
   </select>
 </div>
 
@@ -1270,11 +1270,30 @@ const DATASETS = {
   topo:      'https://imagery.mutant.kiwi/all_topographic.fgb',
 };
 
-let currentDataset = 'imagery';
-function fgbUrl() { return DATASETS[currentDataset] || DATASETS.imagery; }
+// The dataset the viewer opens on. Kept in step with which <option> carries
+// `selected` in the markup above.
+const DEFAULT_DATASET = 'topo';
+// A share link written before the dataset selector existed, and every link
+// written while Aerial Imagery was the default, carries no ds= parameter and
+// means imagery. That meaning cannot move with the default or those links
+// would silently open on the wrong data.
+const LEGACY_DATASET = 'imagery';
+let currentDataset = DEFAULT_DATASET;
+function fgbUrl() { return DATASETS[currentDataset] || DATASETS[DEFAULT_DATASET]; }
 // Retrolens holds scanned historic photos: plain JPGs, NOT georeferenced.
 // They are viewed, never draped on the map — the COG pipeline is bypassed.
 function isPhotoDataset() { return currentDataset === 'retrolens'; }
+
+// What the "Searching…" message counts. The imagery view merges the imagery
+// and Retrolens indexes, which is why its figure is the larger one.
+const DATASET_COUNTS = {
+  imagery:   '621,728 imagery sheets',
+  retrolens: '345,356 historic photographs',
+  topo:      '5,849 topographic sheets',
+};
+function searchingLabel() {
+  return DATASET_COUNTS[currentDataset] || 'the index';
+}
 
 // A result is a scanned photo (plain JPG, not georeferenced) rather than a
 // COG tile. Detected per feature because the imagery view merges both.
@@ -2391,7 +2410,7 @@ map.on('click', async e => {
   resultsEl.innerHTML = `
     <div class="state-msg">
       <div class="spinner"></div>
-      <p>Searching <strong>621,728</strong> imagery sheets…</p>
+      <p>Searching <strong>${searchingLabel()}</strong>…</p>
     </div>`;
   progressEl.style.width = '0%';
 
@@ -5210,7 +5229,9 @@ function _buildShareUrl(extraParams) {
   const lng    = centre.lng.toFixed(6);
   const lat    = centre.lat.toFixed(6);
   let hash     = `${lng},${lat},${zoom}z`;
-  if (currentDataset !== 'imagery') hash += '&ds=' + currentDataset;
+  // Always written, now that the default is no longer the one an absent
+  // ds= implies — otherwise an Aerial Imagery link would reopen on maps.
+  hash += '&ds=' + currentDataset;
   if (extraParams) hash += '&' + extraParams;
   return window.location.origin + window.location.pathname + '#' + hash;
 }
@@ -5646,12 +5667,12 @@ document.getElementById('dataset-select').onchange = (e) => {
       return [k, decodeURIComponent(v.join('='))];
     }));
 
-    // Restore dataset first — queries below must hit the right FGB
-    if (params.ds && DATASETS[params.ds]) {
-      currentDataset = params.ds;
-      const sel = document.getElementById('dataset-select');
-      if (sel) sel.value = params.ds;
-    }
+    // Restore dataset first — queries below must hit the right FGB.
+    // No ds= means the link predates this parameter, so it means imagery.
+    const ds = (params.ds && DATASETS[params.ds]) ? params.ds : LEGACY_DATASET;
+    currentDataset = ds;
+    const dsSel = document.getElementById('dataset-select');
+    if (dsSel) dsSel.value = ds;
 
     // Auto-query: simulate a map click at the stored position
     if (params.q) {
@@ -5664,7 +5685,7 @@ document.getElementById('dataset-select').onchange = (e) => {
         countEl.textContent = '…';
         resultsEl.innerHTML = '';
         openPanel();
-        resultsEl.innerHTML = `<div class="state-msg"><div class="spinner"></div><p>Searching <strong>621,728</strong> imagery sheets…</p></div>`;
+        resultsEl.innerHTML = `<div class="state-msg"><div class="spinner"></div><p>Searching <strong>${searchingLabel()}</strong>…</p></div>`;
         progressEl.style.width = '0%';
         window._lastResults = [];
         const token = { cancelled: false };
