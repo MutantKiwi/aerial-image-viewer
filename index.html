@@ -817,6 +817,27 @@ window._zstdReady = new Promise((resolve, reject) => {
   .ctx-item:hover { background: rgba(71,200,255,0.08); color: var(--accent2); }
   .ctx-item-icon { font-size: 13px; flex-shrink: 0; }
 
+  /* ── Edition picker — a sheet is often held in several printings ── */
+  #edition-menu {
+    position: fixed; z-index: 99999; display: none;
+    background: rgba(8,10,13,0.97); border: 1px solid rgba(71,200,255,0.25);
+    border-radius: 6px; backdrop-filter: blur(12px);
+    box-shadow: 0 4px 24px rgba(0,0,0,0.6);
+    font-family: 'Consolas', 'SF Mono', monospace; font-size: 11px;
+    min-width: 190px; max-height: 320px; overflow-y: auto;
+  }
+  #edition-menu.visible { display: block; }
+  .ed-item {
+    display: flex; align-items: baseline; gap: 8px;
+    padding: 7px 12px; color: var(--text); cursor: pointer;
+    transition: background 0.1s;
+  }
+  .ed-item:hover { background: rgba(71,200,255,0.08); color: var(--accent2); }
+  .ed-year { font-weight: 600; min-width: 34px; }
+  .ed-note { color: var(--muted); font-size: 10px; }
+  .ed-item.current { color: var(--accent3); }
+  .ed-item.current .ed-note { color: var(--accent3); opacity: 0.75; }
+
 </style>
 </head>
 <body>
@@ -1006,9 +1027,17 @@ window._zstdReady = new Promise((resolve, reject) => {
   <div class="ctx-item" id="ctx-share-image">
     <span class="ctx-item-icon">⤴</span> Share image link
   </div>
+  <div class="ctx-item" id="ctx-editions">
+    <span class="ctx-item-icon">&#128197;</span> <span id="ctx-editions-label">Other editions</span>
+  </div>
   <a class="ctx-item" id="ctx-download-link" href="#" download>
     <span class="ctx-item-icon">↓</span> Download GeoTIFF
   </a>
+</div>
+
+<div id="edition-menu">
+  <div class="ctx-header" id="edition-menu-title"></div>
+  <div id="edition-menu-list"></div>
 </div>
 
 <div id="cog-overlay-bar">
@@ -2474,6 +2503,8 @@ function appendCard(feature, index, container) {
           data-cog-title-unicode="${escHtml(props.title_unicode || '')}"
           data-cog-series-key="${escHtml(_seriesKeyOf(props))}"
           data-cog-year="${escHtml(props.year || '')}"
+          data-cog-sheet="${escHtml(props.sheet || '')}"
+          data-cog-sheet-name="${escHtml(props.sheet_name || '')}"
           data-cog-asset-id="${escHtml(props.asset_id || '')}">
           <svg width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg>
           Open Tile
@@ -3794,7 +3825,9 @@ async function toggleLayerExtents(titleUnicode, label, btn) {
     // rather than title_unicode which is the machine-readable series identifier.
     loadCogOnMap(cogUrl, label, assetId, titleUnicode,
                  _seriesKeyOf(feat.properties),
-                 (feat.properties || {}).year || '');
+                 (feat.properties || {}).year || '',
+                 { sheet: (feat.properties || {}).sheet,
+                   sheetName: (feat.properties || {}).sheet_name });
   };
   entry.onEnter = () => { map.getCanvas().style.cursor = 'pointer'; };
   entry.onLeave = () => { map.getCanvas().style.cursor = ''; };
@@ -4026,7 +4059,10 @@ function _syncToggleAllBtn() {
 // skips its own fitBounds and the saved view survives.
 let _suppressFit = false;
 
-async function loadCogOnMap(url, label, assetId, titleUnicode, seriesKey, year) {
+// `extra` carries the index fields the COG itself cannot supply — the sheet
+// index and name, which the edition picker needs to find a sheet's other
+// printings. Optional, so the older callers keep working unchanged.
+async function loadCogOnMap(url, label, assetId, titleUnicode, seriesKey, year, extra) {
   // If already loaded, just re-render (no duplicate)
   if (_cogMap.has(url)) {
     debugInfo('COG already on map: ' + url.split('/').pop());
@@ -4064,6 +4100,8 @@ async function loadCogOnMap(url, label, assetId, titleUnicode, seriesKey, year) 
                     // Which index this sheet came from, so its neatline is
                     // still findable after the dataset selector is changed.
                     datasetUrl: fgbUrl(),
+                    sheet: (extra && extra.sheet) || '',
+                    sheetName: (extra && extra.sheetName) || '',
                     clip: clipMarginsDefault(),
                     opacity: 0.9,
                     visible: true,
@@ -4368,6 +4406,138 @@ async function readRastersLerc(tiff, image, opts) {
 //
 // The polygon is fetched from the index by asset_id, converted once into the
 // sheet's own grid (the space the pixel window maths works in), and cached.
+// ── Editions ────────────────────────────────────────────────────────────────
+// A map sheet is typically held in several printings — N10 Kaitaia exists as
+// 1965 and 1977, and plenty of sheets have four. They share a sheet index and
+// a footprint and differ only by date, so they cannot be told apart on the map
+// and the viewer has to offer the choice explicitly.
+//
+// Only the map series carry this: an aerial survey tile has no edition, so the
+// control is shown when the index gives the feature a sheet index.
+function hasEditions(props) {
+  return !!(props && props.sheet && props.title_unicode);
+}
+
+// Centre of a footprint's bounding box — NOT the average of its vertices.
+// A neatline ring is densified unevenly along its edges, so a vertex average
+// drifts towards whichever edge carries more points; on an irregular park
+// sheet that drift runs to kilometres. The reference this is compared against
+// is a bounding-box centre, so it has to be measured the same way.
+function _footprintCentre(geom) {
+  if (!geom) return null;
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  (function walk(c) {
+    if (typeof c[0] === 'number') {
+      if (c[0] < minX) minX = c[0];
+      if (c[0] > maxX) maxX = c[0];
+      if (c[1] < minY) minY = c[1];
+      if (c[1] > maxY) maxY = c[1];
+    } else c.forEach(walk);
+  })(geom.coordinates);
+  return isFinite(minX) ? [(minX + maxX) / 2, (minY + maxY) / 2] : null;
+}
+
+// Two items can share a sheet index without being editions of each other.
+// Sixteen sheets in the index are published in two parts — NZMS273_4_1980_s1
+// and _s2 — whose footprints sit 22 km apart. They are different ground, so
+// offering one in place of the other would move the map. Editions of the same
+// ground share a footprint, so position is what separates the two cases.
+const EDITION_SAME_GROUND_M = 5000;
+
+// Every printing of one sheet, newest first. Searched over the sheet's own
+// footprint, so this is one small indexed read.
+async function editionsOfSheet(datasetUrl, titleUnicode, sheet, rect, refCentre) {
+  const out = [];
+  try {
+    for await (const f of flatgeobuf.deserialize(datasetUrl, rect)) {
+      const p = f.properties || {};
+      if (p.title_unicode !== titleUnicode || p.sheet !== sheet) continue;
+      if (!p.asset_url_image) continue;
+      if (refCentre) {
+        const c = _footprintCentre(f.geometry);
+        if (!c || Math.hypot(c[0] - refCentre[0], c[1] - refCentre[1])
+                  > EDITION_SAME_GROUND_M) continue;
+      }
+      out.push({ url: p.asset_url_image, p });
+    }
+  } catch (err) { debugErr('Editions lookup: ' + err.message); }
+  out.sort((a, b) => (parseInt(b.p.year, 10) || 0) - (parseInt(a.p.year, 10) || 0));
+  return out;
+}
+
+// NZTM query box around a loaded sheet, from the corners already computed.
+function _cogRectNZTM(cog, padM) {
+  const lngs = [cog.nwLng, cog.neLng, cog.seLng, cog.swLng];
+  const lats = [cog.nwLat, cog.neLat, cog.seLat, cog.swLat];
+  const a = toNZTM(Math.min(...lngs), Math.min(...lats));
+  const b = toNZTM(Math.max(...lngs), Math.max(...lats));
+  const pad = padM || 100;
+  return { minX: Math.min(a[0], b[0]) - pad, minY: Math.min(a[1], b[1]) - pad,
+           maxX: Math.max(a[0], b[0]) + pad, maxY: Math.max(a[1], b[1]) + pad };
+}
+
+// One picker, used both when adding a neighbouring sheet and when swapping
+// the edition of a sheet already on the map.
+function showEditionMenu(title, items, clientX, clientY, onPick) {
+  const menu = document.getElementById('edition-menu');
+  const list = document.getElementById('edition-menu-list');
+  document.getElementById('edition-menu-title').textContent = title;
+  list.innerHTML = items.map((it, i) => `
+    <div class="ed-item${it.current ? ' current' : ''}" data-ed-idx="${i}">
+      <span class="ed-year">${escHtml(it.year || '?')}</span>
+      <span class="ed-note">${escHtml(it.note || '')}</span>
+    </div>`).join('');
+  list.querySelectorAll('[data-ed-idx]').forEach(el => {
+    el.addEventListener('click', ev => {
+      ev.stopPropagation();
+      hideEditionMenu();
+      onPick(items[+el.dataset.edIdx]);
+    });
+  });
+  menu.style.left = '0px'; menu.style.top = '0px';
+  menu.classList.add('visible');
+  const mw = menu.offsetWidth, mh = menu.offsetHeight;
+  menu.style.left = (clientX + mw > window.innerWidth  ? clientX - mw : clientX) + 'px';
+  menu.style.top  = (clientY + mh > window.innerHeight ? Math.max(4, clientY - mh) : clientY) + 'px';
+}
+
+function hideEditionMenu() {
+  document.getElementById('edition-menu').classList.remove('visible');
+}
+
+document.addEventListener('click', e => {
+  const menu = document.getElementById('edition-menu');
+  if (menu && !menu.contains(e.target)) hideEditionMenu();
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') hideEditionMenu();
+});
+
+// Swap a sheet already on the map for another printing of itself, keeping
+// how it is being viewed — opacity, visibility and whether it is clipped.
+function swapCogEdition(cog, pick) {
+  if (!cog || !pick || pick.url === cog.url) return;
+  const keep = { opacity: cog.opacity, visible: cog.visible, clip: cog.clip };
+  removeCogOverlay(cog.url);
+  loadCogOnMap(pick.url, pick.p.title || cog.label,
+               pick.p.asset_id || '', pick.p.title_unicode,
+               _seriesKeyOf(pick.p), pick.p.year || '',
+               { sheet: pick.p.sheet, sheetName: pick.p.sheet_name })
+    .then(() => {
+      const e = _cogMap.get(pick.url);
+      if (!e) return;
+      Object.assign(e, keep);
+      if (map.getLayer(e.layerId)) {
+        map.setPaintProperty(e.layerId, 'raster-opacity', keep.opacity);
+        map.setLayoutProperty(e.layerId, 'visibility',
+                              keep.visible === false ? 'none' : 'visible');
+      }
+      _updateCogBar();
+      renderOneCog(e);
+    })
+    .catch(err => debugErr('Edition swap: ' + err.message));
+}
+
 const _neatlineCache = new Map();   // asset_id -> rings in the sheet's grid
 
 // Assembling a run of sheets is the case where clipping matters, and nobody
@@ -4727,7 +4897,9 @@ resultsEl.addEventListener('click', e => {
       cogBtn.dataset.cogAssetId,
       cogBtn.dataset.cogTitleUnicode,
       cogBtn.dataset.cogSeriesKey,
-      cogBtn.dataset.cogYear
+      cogBtn.dataset.cogYear,
+      { sheet: cogBtn.dataset.cogSheet,
+        sheetName: cogBtn.dataset.cogSheetName }
     );
     return;
   }
@@ -4789,6 +4961,37 @@ function _showCogContextMenu(cogEntry, clientX, clientY) {
       e.stopPropagation();
       _dismissCtxMenu();
       toggleCogClip(cogEntry.url);
+    };
+  }
+
+  // Wire up 'Other editions' — the same sheet in its other printings
+  const edItem = document.getElementById('ctx-editions');
+  const edProps = { sheet: cogEntry.sheet, title_unicode: cogEntry.titleUnicode };
+  const canEdition = hasEditions(edProps) && cogEntry.kind !== 'wmts';
+  edItem.style.display = canEdition ? '' : 'none';
+  if (canEdition) {
+    document.getElementById('ctx-editions-label').textContent =
+      cogEntry.year ? 'Edition: ' + cogEntry.year : 'Other editions';
+    edItem.onclick = async ev => {
+      ev.stopPropagation();
+      _dismissCtxMenu();
+      const r = _cogRectNZTM(cogEntry);
+      const eds = await editionsOfSheet(
+        cogEntry.datasetUrl || fgbUrl(), cogEntry.titleUnicode, cogEntry.sheet, r,
+        [(r.minX + r.maxX) / 2, (r.minY + r.maxY) / 2]);
+      if (!eds.length) return;
+      // Shown even when only one printing is held: "1977 · on the map" says
+      // the sheet has no other edition, which is itself the answer.
+      showEditionMenu(
+        (cogEntry.sheet || '') + ' ' + (cogEntry.sheetName || '') + ' — editions',
+        eds.map(e => ({
+          year: e.p.year, url: e.url, p: e.p,
+          current: e.url === cogEntry.url,
+          note: e.url === cogEntry.url ? 'on the map'
+              : _cogMap.has(e.url) ? 'already open' : '',
+        })),
+        clientX, clientY,
+        pick => { if (!_cogMap.has(pick.url)) swapCogEdition(cogEntry, pick); });
     };
   }
 
@@ -5238,10 +5441,13 @@ async function _restoreProject(encoded, lng, lat, zoom) {
         // The beta page takes seriesKey and year as well, for the neighbour
         // compass. Both derive from the catalogue record, so they are computed
         // here rather than carried in the link.
+        // Always two entries: a shorter list would shift the trailing
+        // index-fields argument into the seriesKey slot.
         const extra = (typeof _seriesKeyOf === 'function')
-          ? [_seriesKeyOf(p), p.year || ''] : [];
+          ? [_seriesKeyOf(p), p.year || ''] : ['', p.year || ''];
         await loadCogOnMap(p.asset_url_image, p.title || s[0],
-                           p.asset_id || '', p.title_unicode || '', ...extra);
+                           p.asset_id || '', p.title_unicode || '', ...extra,
+                           { sheet: p.sheet, sheetName: p.sheet_name });
         const entry = _cogMap.get(p.asset_url_image);
         if (!entry) continue;
         entry.opacity = s[2];
@@ -5402,7 +5608,8 @@ document.getElementById('dataset-select').onchange = (e) => {
             const url = p.asset_url_image || '';
             if (!url) continue;
             loadCogOnMap(url, p.title || titleUnicode, p.asset_id || '',
-                         p.title_unicode || '', _seriesKeyOf(p), p.year || '');
+                         p.title_unicode || '', _seriesKeyOf(p), p.year || '',
+                         { sheet: p.sheet, sheetName: p.sheet_name });
             return;
           }
         })();
@@ -5568,7 +5775,14 @@ window.addEventListener('hashchange', () => {
     if (!compass.contains(e.target)) hideCompass();
   });
 
-  async function loadNeighbour(dir) {
+  function addNeighbour(c, cog) {
+    loadCogOnMap(c.url, c.p.title || cog.label,
+                 c.p.asset_id || c.p.assest_id || '',
+                 c.p.title_unicode, _seriesKeyOf(c.p), c.p.year || '',
+                 { sheet: c.p.sheet, sheetName: c.p.sheet_name });
+  }
+
+  async function loadNeighbour(dir, clientX, clientY) {
     const cog = _cogEntry;
     if (!cog || !cog.seriesKey) return;
     const btn = compass.querySelector('[data-dir="' + dir + '"]');
@@ -5576,18 +5790,36 @@ window.addEventListener('hashchange', () => {
     hideCompass();
     try {
       const cands = await neighbourCandidates(cog, dir);
-      if (cands.length) {
-        const best = cands[0];
-        if (cands.length > 1) {
-          debugInfo(`Compass ${dir}: ${cands.length} editions, chose ` +
-                    `${best.p.year || '?'} (viewing ${cog.year || '?'})`);
-        }
-        loadCogOnMap(best.url, best.p.title || cog.label,
-                     best.p.asset_id || best.p.assest_id || '',
-                     best.p.title_unicode, _seriesKeyOf(best.p),
-                     best.p.year || '');
-        return;
-      }
+      if (!cands.length) return;
+      const best = cands[0];
+
+      // The neighbour is one sheet; it may be held in several printings.
+      // Candidates are already ordered nearest-first, then by date, so the
+      // ones sharing the winner's sheet index are its editions.
+      // Same sheet index AND the same ground: a two-part sheet shares the
+      // index but sits kilometres away, and is not an alternative printing.
+      const editions = best.p.sheet
+        ? cands.filter(c => c.p.sheet === best.p.sheet &&
+                            c.p.title_unicode === best.p.title_unicode &&
+                            Math.abs(c.dist - best.dist) < EDITION_SAME_GROUND_M)
+        : [best];
+
+      if (editions.length < 2) { addNeighbour(best, cog); return; }
+
+      // More than one printing available, so ask rather than choose. The
+      // first row is the one the automatic pick would have taken — nearest
+      // in date to the sheet already on the map — so accepting is one click.
+      debugInfo(`Compass ${dir}: ${editions.length} editions of ` +
+                `${best.p.sheet} (viewing ${cog.year || '?'})`);
+      showEditionMenu(
+        (best.p.sheet || '') + ' ' + (best.p.sheet_name || '') + ' — pick an edition',
+        editions.map((e, i) => ({
+          year: e.p.year, url: e.url, p: e.p,
+          note: i === 0 ? 'closest to ' + (cog.year || 'this sheet') : '',
+        })),
+        clientX !== undefined ? clientX : window.innerWidth / 2,
+        clientY !== undefined ? clientY : window.innerHeight / 2,
+        pick => addNeighbour(pick, cog));
     } catch(err) {
       debugErr('Compass: ' + err.message);
     } finally {
@@ -5596,7 +5828,10 @@ window.addEventListener('hashchange', () => {
   }
 
   compass.querySelectorAll('.compass-btn').forEach(btn => {
-    btn.addEventListener('click', e => { e.stopPropagation(); loadNeighbour(btn.dataset.dir); });
+    btn.addEventListener('click', e => {
+      e.stopPropagation();
+      loadNeighbour(btn.dataset.dir, e.clientX, e.clientY);
+    });
   });
 
   // No mousemove trigger — compass only activates via right-click menu
