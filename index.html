@@ -5292,28 +5292,91 @@ window.addEventListener('hashchange', () => {
     s:  [ 0,   -1.0], sw: [-1.0, -1.0], w:  [-1.0,  0  ], nw: [-1.0,  1.0],
   };
 
-  // Probe one direction — STRICT: must match titleUnicode exactly
-  async function probeDir(cog, dir) {
-    if (!cog.seriesKey) return false;
-    const key = cog.url + ':' + dir;
-    if (key in _probeCache) return _probeCache[key];
+  // Step one sheet across, in the grid the sheet is actually tiled on.
+  //
+  // cog.minE..maxN are in the image's OWN grid — for a historic map sheet
+  // that is a yard grid or NZMG, not NZTM (see cogCrs). Sheets tile
+  // regularly in that grid and not in NZTM, so the step is taken there and
+  // only the resulting target box is converted into NZTM, which is what the
+  // FlatGeobuf index is indexed in. Stepping in native units and querying
+  // the index with them directly puts the target tens of thousands of
+  // kilometres away, and every direction comes back empty.
+  function neighbourTarget(cog, dir) {
     const [dE, dN] = DIR_OFFSETS[dir];
     const spanE = cog.maxE - cog.minE, spanN = cog.maxN - cog.minN;
     const cE = (cog.minE + cog.maxE) / 2, cN = (cog.minN + cog.maxN) / 2;
     const tE = cE + dE * spanE, tN = cN + dN * spanN;
     const pad = Math.min(spanE, spanN) * 0.45;
-    const rect = { minX: tE-pad, minY: tN-pad, maxX: tE+pad, maxY: tN+pad };
-    let found = false;
+    const toMap = cog.crsDef
+      ? (x, y) => toNZTM(...proj4(cog.crsDef, 'EPSG:4326', [x, y]))
+      : (x, y) => [x, y];
+    const xs = [], ys = [];
+    for (const [x, y] of [[tE - pad, tN - pad], [tE - pad, tN + pad],
+                          [tE + pad, tN + pad], [tE + pad, tN - pad]]) {
+      const [e, n] = toMap(x, y);
+      xs.push(e); ys.push(n);
+    }
+    const [ctrE, ctrN] = toMap(tE, tN);
+    return {
+      centre: [ctrE, ctrN],
+      rect: { minX: Math.min(...xs), minY: Math.min(...ys),
+              maxX: Math.max(...xs), maxY: Math.max(...ys) },
+      // Half the diagonal of the query box, used to reject a sheet that
+      // merely clips the box from two sheets away.
+      reach: Math.max(Math.max(...xs) - Math.min(...xs),
+                      Math.max(...ys) - Math.min(...ys)) / 2,
+    };
+  }
+
+  function centroidOf(geom) {
+    let sx = 0, sy = 0, n = 0;
+    (function walk(c) {
+      if (typeof c[0] === 'number') { sx += c[0]; sy += c[1]; n++; }
+      else c.forEach(walk);
+    })(geom.coordinates);
+    return n ? [sx / n, sy / n] : null;
+  }
+
+  // Everything in one direction, nearest first. A sheet is often held in
+  // several editions sharing a footprint, so distance ties within a
+  // kilometre fall through to the edition closest in date to what is
+  // already on the map — assembling a run across a district is only
+  // meaningful if the sheets are of the same era. Ties go to the later
+  // printing.
+  async function neighbourCandidates(cog, dir) {
+    if (!cog.seriesKey) return [];
+    const { centre, rect, reach } = neighbourTarget(cog, dir);
+    const cands = [];
     try {
       for await (const feat of flatgeobuf.deserialize(fgbUrl(), rect)) {
         const p = feat.properties || {};
-        if (!p.asset_url_image) continue;
-        // Same-series check, dataset aware
-        if (!cog.seriesKey || _seriesKeyOf(p) !== cog.seriesKey) continue;
-        if (_cogMap.has(p.asset_url_image)) continue; // already loaded
-        found = true; break;
+        const url = p.asset_url_image || '';
+        if (!url || _cogMap.has(url)) continue;
+        if (_seriesKeyOf(p) !== cog.seriesKey) continue;
+        const c = feat.geometry ? centroidOf(feat.geometry) : null;
+        const dist = c ? Math.hypot(c[0] - centre[0], c[1] - centre[1]) : Infinity;
+        if (dist > reach) continue;   // clipped the box from further away
+        cands.push({ url, p, dist });
       }
-    } catch(_) {}
+    } catch (_) { return []; }
+    const target = parseInt(cog.year, 10) || 0;
+    cands.sort((a, b) => {
+      if (Math.abs(a.dist - b.dist) > 1000) return a.dist - b.dist;
+      const ya = parseInt(a.p.year, 10) || 0, yb = parseInt(b.p.year, 10) || 0;
+      if (target) {
+        const da = Math.abs(ya - target), db = Math.abs(yb - target);
+        if (da !== db) return da - db;
+      }
+      return yb - ya;
+    });
+    return cands;
+  }
+
+  async function probeDir(cog, dir) {
+    if (!cog.seriesKey) return false;
+    const key = cog.url + ':' + dir;
+    if (key in _probeCache) return _probeCache[key];
+    const found = (await neighbourCandidates(cog, dir)).length > 0;
     _probeCache[key] = found;
     return found;
   }
@@ -5361,41 +5424,12 @@ window.addEventListener('hashchange', () => {
   async function loadNeighbour(dir) {
     const cog = _cogEntry;
     if (!cog || !cog.seriesKey) return;
-    const [dE, dN] = DIR_OFFSETS[dir];
-    const spanE = cog.maxE - cog.minE, spanN = cog.maxN - cog.minN;
-    const cE = (cog.minE + cog.maxE) / 2, cN = (cog.minN + cog.maxN) / 2;
-    const tE = cE + dE * spanE, tN = cN + dN * spanN;
-    const pad = Math.min(spanE, spanN) * 0.45;
-    const rect = { minX: tE-pad, minY: tN-pad, maxX: tE+pad, maxY: tN+pad };
     const btn = compass.querySelector('[data-dir="' + dir + '"]');
     if (btn) btn.classList.add('loading');
     hideCompass();
     try {
-      // A map sheet is often held in several editions (1954, 1970, 1977).
-      // Collect every candidate, then take the one closest in date to the
-      // sheet already on the map — assembling a run across a district is
-      // only meaningful if the sheets are of the same era. Ties go to the
-      // later printing.
-      const cands = [];
-      for await (const feat of flatgeobuf.deserialize(fgbUrl(), rect)) {
-        const p   = feat.properties || {};
-        const url = p.asset_url_image || '';
-        if (!url) continue;
-        if (_cogMap.has(url)) continue;
-        if (_seriesKeyOf(p) !== cog.seriesKey) continue;
-        cands.push({ url, p });
-      }
+      const cands = await neighbourCandidates(cog, dir);
       if (cands.length) {
-        const target = parseInt(cog.year, 10) || 0;
-        cands.sort((a, b) => {
-          const ya = parseInt(a.p.year, 10) || 0;
-          const yb = parseInt(b.p.year, 10) || 0;
-          if (target) {
-            const da = Math.abs(ya - target), db = Math.abs(yb - target);
-            if (da !== db) return da - db;
-          }
-          return yb - ya;
-        });
         const best = cands[0];
         if (cands.length > 1) {
           debugInfo(`Compass ${dir}: ${cands.length} editions, chose ` +
